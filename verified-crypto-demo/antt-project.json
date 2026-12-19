@@ -1,0 +1,4 @@
+{
+  "name": "verified_crypto",
+  "mounts": {"std": "../antt/lib"}
+}

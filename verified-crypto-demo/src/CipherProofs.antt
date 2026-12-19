@@ -1,0 +1,178 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Author: Abdulaziz Akraa (abdulaziz-1akraa)
+--
+-- Formally Verified Symmetric Cryptography Primitives in AnTT
+-- 1. Boolean XOR Algebra (commutativity, associativity, self-inverse, cancellation)
+-- 2. Dependently-Typed Fixed-Width Bit-Vectors (BitVec n — zero runtime length mismatches)
+-- 3. Verified N-Bit XOR Stream Cipher (lossless encrypt/decrypt round-trip guarantee)
+-- 4. Verified Multi-Round Feistel Block Cipher Network (arbitrary round schedule & one-way round function F)
+
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Nat use suc, zero, ℕ
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- 1. Boolean XOR Algebra
+-- ============================================================================
+
+abbrev pub xor : Bool → Bool → Bool
+xor false false = false
+xor false true  = true
+xor true  false = true
+xor true  true  = false
+
+pub xor_comm : (a b : Bool) → xor a b ≡ xor b a
+xor_comm false false = refl
+xor_comm false true  = refl
+xor_comm true  false = refl
+xor_comm true  true  = refl
+
+pub xor_assoc : (a b c : Bool) → xor (xor a b) c ≡ xor a (xor b c)
+xor_assoc false false false = refl
+xor_assoc false false true  = refl
+xor_assoc false true  false = refl
+xor_assoc false true  true  = refl
+xor_assoc true  false false = refl
+xor_assoc true  false true  = refl
+xor_assoc true  true  false = refl
+xor_assoc true  true  true  = refl
+
+pub xor_self : (a : Bool) → xor a a ≡ false
+xor_self false = refl
+xor_self true  = refl
+
+pub xor_false_right : (a : Bool) → xor a false ≡ a
+xor_false_right false = refl
+xor_false_right true  = refl
+
+pub xor_false_left : (a : Bool) → xor false a ≡ a
+xor_false_left false = refl
+xor_false_left true  = refl
+
+pub xor_cancel_left : (k m : Bool) → xor k (xor k m) ≡ m
+xor_cancel_left false false = refl
+xor_cancel_left false true  = refl
+xor_cancel_left true  false = refl
+xor_cancel_left true  true  = refl
+
+pub xor_cancel_right : (m k : Bool) → xor (xor m k) k ≡ m
+xor_cancel_right false false = refl
+xor_cancel_right false true  = refl
+xor_cancel_right true  false = refl
+xor_cancel_right true  true  = refl
+
+-- ============================================================================
+-- 2. Dependently-Typed Fixed-Width Bit-Vectors (BitVec n)
+-- ============================================================================
+
+pub data BitVec : ℕ → Type 0 where
+  nil  : BitVec zero
+  cons : {n : ℕ} → Bool → BitVec n → BitVec (suc n)
+
+abbrev pub bv_zero : (n : ℕ) → BitVec n
+bv_zero zero    = BitVec.nil
+bv_zero (suc n) = BitVec.cons false (bv_zero n)
+
+abbrev pub bv_xor : {n : ℕ} → BitVec n → BitVec n → BitVec n
+bv_xor BitVec.nil         BitVec.nil         = BitVec.nil
+bv_xor (BitVec.cons x xs) (BitVec.cons y ys) = BitVec.cons (xor x y) (bv_xor xs ys)
+
+pub bv_xor_comm : {n : ℕ} (u v : BitVec n) → bv_xor u v ≡ bv_xor v u
+bv_xor_comm BitVec.nil         BitVec.nil         = refl
+bv_xor_comm (BitVec.cons x xs) (BitVec.cons y ys) =
+  λ i. BitVec.cons (xor_comm x y i) (bv_xor_comm xs ys i)
+
+pub bv_xor_assoc : {n : ℕ} (u v w : BitVec n) → bv_xor (bv_xor u v) w ≡ bv_xor u (bv_xor v w)
+bv_xor_assoc BitVec.nil         BitVec.nil         BitVec.nil         = refl
+bv_xor_assoc (BitVec.cons x xs) (BitVec.cons y ys) (BitVec.cons z zs) =
+  λ i. BitVec.cons (xor_assoc x y z i) (bv_xor_assoc xs ys zs i)
+
+pub bv_xor_self : {n : ℕ} (u : BitVec n) → bv_xor u u ≡ bv_zero n
+bv_xor_self BitVec.nil         = refl
+bv_xor_self (BitVec.cons x xs) =
+  λ i. BitVec.cons (xor_self x i) (bv_xor_self xs i)
+
+pub bv_xor_zero_right : {n : ℕ} (u : BitVec n) → bv_xor u (bv_zero n) ≡ u
+bv_xor_zero_right BitVec.nil         = refl
+bv_xor_zero_right (BitVec.cons x xs) =
+  λ i. BitVec.cons (xor_false_right x i) (bv_xor_zero_right xs i)
+
+pub bv_xor_cancel_left : {n : ℕ} (k m : BitVec n) → bv_xor k (bv_xor k m) ≡ m
+bv_xor_cancel_left BitVec.nil         BitVec.nil         = refl
+bv_xor_cancel_left (BitVec.cons k ks) (BitVec.cons m ms) =
+  λ i. BitVec.cons (xor_cancel_left k m i) (bv_xor_cancel_left ks ms i)
+
+pub bv_xor_cancel_right : {n : ℕ} (m k : BitVec n) → bv_xor (bv_xor m k) k ≡ m
+bv_xor_cancel_right BitVec.nil         BitVec.nil         = refl
+bv_xor_cancel_right (BitVec.cons m ms) (BitVec.cons k ks) =
+  λ i. BitVec.cons (xor_cancel_right m k i) (bv_xor_cancel_right ms ks i)
+
+-- ============================================================================
+-- 3. Verified Symmetric N-Bit XOR Stream Ciphe
+-- ============================================================================
+
+abbrev pub stream_encrypt : {n : ℕ} → BitVec n → BitVec n → BitVec n
+stream_encrypt key plaintext = bv_xor key plaintext
+
+abbrev pub stream_decrypt : {n : ℕ} → BitVec n → BitVec n → BitVec n
+stream_decrypt key ciphertext = bv_xor key ciphertext
+
+pub stream_roundtrip : {n : ℕ} (key plaintext : BitVec n)
+    → stream_decrypt key (stream_encrypt key plaintext) ≡ plaintext
+stream_roundtrip key plaintext = bv_xor_cancel_left key plaintext
+
+-- ============================================================================
+-- 4. Verified Multi-Round Feistel Block Cipher Network
+--    (Core structure of DES, Blowfish, Twofish, Camellia)
+-- ============================================================================
+
+abbrev pub feistel_round : {n : ℕ} {Key : Type 0}
+    → (Key → BitVec n → BitVec n)
+    → Key
+    → (BitVec n × BitVec n)
+    → (BitVec n × BitVec n)
+feistel_round F k blk = (blk.1, bv_xor blk.0 (F k blk.1))
+
+abbrev pub feistel_unround : {n : ℕ} {Key : Type 0}
+    → (Key → BitVec n → BitVec n)
+    → Key
+    → (BitVec n × BitVec n)
+    → (BitVec n × BitVec n)
+feistel_unround F k blk = (bv_xor blk.1 (F k blk.0), blk.0)
+
+pub feistel_round_invertible : {n : ℕ} {Key : Type 0}
+    (F : Key → BitVec n → BitVec n)
+    (k : Key)
+    (blk : BitVec n × BitVec n)
+    → feistel_unround F k (feistel_round F k blk) ≡ blk
+feistel_round_invertible F k blk =
+  λ i. (bv_xor_cancel_right blk.0 (F k blk.1) i, blk.1)
+
+abbrev pub feistel_encrypt : {n : ℕ} {Key : Type 0}
+    → (Key → BitVec n → BitVec n)
+    → List Key
+    → (BitVec n × BitVec n)
+    → (BitVec n × BitVec n)
+feistel_encrypt F []       blk = blk
+feistel_encrypt F (k ∷ ks) blk = feistel_round F k (feistel_encrypt F ks blk)
+
+abbrev pub feistel_decrypt : {n : ℕ} {Key : Type 0}
+    → (Key → BitVec n → BitVec n)
+    → List Key
+    → (BitVec n × BitVec n)
+    → (BitVec n × BitVec n)
+feistel_decrypt F []       blk = blk
+feistel_decrypt F (k ∷ ks) blk = feistel_decrypt F ks (feistel_unround F k blk)
+
+-- Main Theorem: Any multi-round Feistel block cipher is guaranteed lossless & invertible
+-- for ANY arbitrary one-way round function F and ANY round-key schedule ks.
+pub feistel_cipher_correct : {n : ℕ} {Key : Type 0}
+    (F : Key → BitVec n → BitVec n)
+    (ks : List Key)
+    (plaintext : BitVec n × BitVec n)
+    → feistel_decrypt F ks (feistel_encrypt F ks plaintext) ≡ plaintext
+feistel_cipher_correct F []       plaintext = refl
+feistel_cipher_correct F (k ∷ ks) plaintext =
+  ap (feistel_decrypt F ks) (feistel_round_invertible F k (feistel_encrypt F ks plaintext))
+  ∙ feistel_cipher_correct F ks plaintext
