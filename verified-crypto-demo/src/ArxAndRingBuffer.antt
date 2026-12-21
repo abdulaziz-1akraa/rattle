@@ -1,0 +1,233 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Author: Abdulaziz Akraa (abdulaziz-1akraa)
+--
+-- Formally Verified Bit-Rotation, Rotate-XOR Cipher, and Bounded Ring-Buffer Primitives in AnTT
+-- 1. N-Bit Circular Bit-Vector Rotations (bv_snoc, bv_rotl1, bv_rotr1, bv_rotl, bv_rotr & mutual inverse proofs)
+-- 2. Verified Multi-Round Rotate-XOR (ARX-style) Symmetric Cipher (rx_cipher_correct & bijectivity)
+-- 3. Compile-Time Bounded Ring-Buffer Cursor (RingCursor over Fin (suc cap) — zero runtime bounds checks)
+
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Nat use
+    Fin, eq-or-lt_of_le, le_of_eq, le_of_suc-le-suc, le_prop, lt-suc_self, lt_irrefl,
+    lt_of_le_of_lt, not-suc-le-zero, suc, suc-le-suc, zero, zero-le, ℕ, ◌+◌, ◌<◌, ◌≤◌
+use std.Nat.Fin
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from verified_crypto.CipherProofs use BitVec, bv_xor, bv_xor_cancel_left
+
+-- ============================================================================
+-- 1. N-Bit Circular Bit-Vector Rotations (1-Bit and K-Bit)
+-- ============================================================================
+
+abbrev pub bv_snoc : {n : ℕ} → BitVec n → Bool → BitVec (suc n)
+bv_snoc BitVec.nil         b = BitVec.cons b BitVec.nil
+bv_snoc (BitVec.cons x xs) b = BitVec.cons x (bv_snoc xs b)
+
+abbrev pub bv_init : {n : ℕ} → Bool → BitVec n → BitVec n
+bv_init x BitVec.nil         = BitVec.nil
+bv_init x (BitVec.cons y ys) = BitVec.cons x (bv_init y ys)
+
+abbrev pub bv_last : {n : ℕ} → Bool → BitVec n → Bool
+bv_last x BitVec.nil         = x
+bv_last x (BitVec.cons y ys) = bv_last y ys
+
+abbrev pub bv_rotl1 : {n : ℕ} → BitVec n → BitVec n
+bv_rotl1 BitVec.nil         = BitVec.nil
+bv_rotl1 (BitVec.cons x xs) = bv_snoc xs x
+
+abbrev pub bv_rotr1 : {n : ℕ} → BitVec n → BitVec n
+bv_rotr1 BitVec.nil         = BitVec.nil
+bv_rotr1 (BitVec.cons x xs) = BitVec.cons (bv_last x xs) (bv_init x xs)
+
+pub bv_last_snoc : {n : ℕ} (x : Bool) (xs : BitVec n) (b : Bool)
+    → bv_last x (bv_snoc xs b) ≡ b
+bv_last_snoc x BitVec.nil         b = refl
+bv_last_snoc x (BitVec.cons y ys) b = bv_last_snoc y ys b
+
+pub bv_init_snoc : {n : ℕ} (x : Bool) (xs : BitVec n) (b : Bool)
+    → bv_init x (bv_snoc xs b) ≡ BitVec.cons x xs
+bv_init_snoc x BitVec.nil         b = refl
+bv_init_snoc x (BitVec.cons y ys) b =
+  λ i. BitVec.cons x (bv_init_snoc y ys b i)
+
+pub bv_rotr1_snoc : {n : ℕ} (xs : BitVec n) (b : Bool)
+    → bv_rotr1 (bv_snoc xs b) ≡ BitVec.cons b xs
+bv_rotr1_snoc BitVec.nil         b = refl
+bv_rotr1_snoc (BitVec.cons y ys) b =
+  λ i. BitVec.cons (bv_last_snoc y ys b i) (bv_init_snoc y ys b i)
+
+pub bv_rotr1_rotl1 : {n : ℕ} (v : BitVec n) → bv_rotr1 (bv_rotl1 v) ≡ v
+bv_rotr1_rotl1 BitVec.nil         = refl
+bv_rotr1_rotl1 (BitVec.cons x xs) = bv_rotr1_snoc xs x
+
+pub bv_snoc_init_last : {n : ℕ} (x : Bool) (xs : BitVec n)
+    → bv_snoc (bv_init x xs) (bv_last x xs) ≡ BitVec.cons x xs
+bv_snoc_init_last x BitVec.nil         = refl
+bv_snoc_init_last x (BitVec.cons y ys) =
+  λ i. BitVec.cons x (bv_snoc_init_last y ys i)
+
+pub bv_rotl1_rotr1 : {n : ℕ} (v : BitVec n) → bv_rotl1 (bv_rotr1 v) ≡ v
+bv_rotl1_rotr1 BitVec.nil         = refl
+bv_rotl1_rotr1 (BitVec.cons x xs) = bv_snoc_init_last x xs
+
+abbrev pub bv_rotl : {n : ℕ} → ℕ → BitVec n → BitVec n
+bv_rotl zero    v = v
+bv_rotl (suc k) v = bv_rotl1 (bv_rotl k v)
+
+abbrev pub bv_rotr : {n : ℕ} → ℕ → BitVec n → BitVec n
+bv_rotr zero    v = v
+bv_rotr (suc k) v = bv_rotr k (bv_rotr1 v)
+
+pub bv_rotr_rotl : {n : ℕ} (k : ℕ) (v : BitVec n) → bv_rotr k (bv_rotl k v) ≡ v
+bv_rotr_rotl zero    v = refl
+bv_rotr_rotl (suc k) v =
+  ap (bv_rotr k) (bv_rotr1_rotl1 (bv_rotl k v)) ∙ bv_rotr_rotl k v
+
+pub bv_rotl_rotr : {n : ℕ} (k : ℕ) (v : BitVec n) → bv_rotl k (bv_rotr k v) ≡ v
+bv_rotl_rotr zero    v = refl
+bv_rotl_rotr (suc k) v =
+  ap bv_rotl1 (bv_rotl_rotr k (bv_rotr1 v)) ∙ bv_rotl1_rotr1 v
+
+-- ============================================================================
+-- 2. Verified Multi-Round Rotate-XOR Symmetric Cipher
+-- ============================================================================
+
+abbrev pub rx_round : {n : ℕ} → BitVec n → BitVec n → BitVec n
+rx_round k msg = bv_xor k (bv_rotl1 msg)
+
+abbrev pub rx_unround : {n : ℕ} → BitVec n → BitVec n → BitVec n
+rx_unround k ct = bv_rotr1 (bv_xor k ct)
+
+pub rx_round_invertible : {n : ℕ} (k msg : BitVec n)
+    → rx_unround k (rx_round k msg) ≡ msg
+rx_round_invertible k msg =
+  ap bv_rotr1 (bv_xor_cancel_left k (bv_rotl1 msg)) ∙ bv_rotr1_rotl1 msg
+
+pub rx_unround_invertible : {n : ℕ} (k ct : BitVec n)
+    → rx_round k (rx_unround k ct) ≡ ct
+rx_unround_invertible k ct =
+  ap (bv_xor k) (bv_rotl1_rotr1 (bv_xor k ct)) ∙ bv_xor_cancel_left k ct
+
+abbrev pub rx_encrypt : {n : ℕ} → List (BitVec n) → BitVec n → BitVec n
+rx_encrypt []       msg = msg
+rx_encrypt (k ∷ ks) msg = rx_round k (rx_encrypt ks msg)
+
+abbrev pub rx_decrypt : {n : ℕ} → List (BitVec n) → BitVec n → BitVec n
+rx_decrypt []       ct = ct
+rx_decrypt (k ∷ ks) ct = rx_decrypt ks (rx_unround k ct)
+
+-- Main Theorem: Multi-round Rotate-XOR decryption recovers the exact plaintext
+-- for every bit-width n and every round-key schedule ks.
+pub rx_cipher_correct : {n : ℕ} (ks : List (BitVec n)) (msg : BitVec n)
+    → rx_decrypt ks (rx_encrypt ks msg) ≡ msg
+rx_cipher_correct []       msg = refl
+rx_cipher_correct (k ∷ ks) msg =
+  ap (rx_decrypt ks) (rx_round_invertible k (rx_encrypt ks msg))
+  ∙ rx_cipher_correct ks msg
+
+pub rx_encrypt_decrypt : {n : ℕ} (ks : List (BitVec n)) (ct : BitVec n)
+    → rx_encrypt ks (rx_decrypt ks ct) ≡ ct
+rx_encrypt_decrypt []       ct = refl
+rx_encrypt_decrypt (k ∷ ks) ct =
+  ap (rx_round k) (rx_encrypt_decrypt ks (rx_unround k ct))
+  ∙ rx_unround_invertible k ct
+
+-- ============================================================================
+-- 3. Compile-Time Bounded Ring-Buffer Cursor (RingCursor cap = Fin (suc cap))
+--    Models a ring buffer with (suc cap) valid slot indices 0 .. cap.
+-- ============================================================================
+
+abbrev pub RingCursor : ℕ → Type 0
+RingCursor cap = Fin (suc cap)
+
+abbrev pub cursor_pos : {cap : ℕ} → RingCursor cap → ℕ
+cursor_pos c = c.0
+
+pub cursor_in_bounds : {cap : ℕ} (c : RingCursor cap) → cursor_pos c ≤ cap
+cursor_in_bounds c = le_of_suc-le-suc c.1
+
+abbrev pub cursor_zero : (cap : ℕ) → RingCursor cap
+cursor_zero cap = Fin.zero cap
+
+abbrev pub cursor_max : (cap : ℕ) → RingCursor cap
+cursor_max cap = (cap, lt-suc_self cap)
+
+abbrev pub cursor_reset : {cap : ℕ} → RingCursor cap → RingCursor cap
+cursor_reset {cap} _ = cursor_zero cap
+
+pub cursor_reset_idempotent : {cap : ℕ} (c : RingCursor cap)
+    → cursor_reset (cursor_reset c) ≡ cursor_reset c
+cursor_reset_idempotent _ = refl
+
+pub cursor_reset_pos : {cap : ℕ} (c : RingCursor cap)
+    → cursor_pos (cursor_reset c) ≡ zero
+cursor_reset_pos _ = refl
+
+abbrev cursor_next_branch : {cap : ℕ} (pos : ℕ) → (pos ≡ cap) ⊎ (pos < cap) → RingCursor cap
+cursor_next_branch {cap} _   (inl _)  = cursor_zero cap
+cursor_next_branch       pos (inr lt) = Fin.succ (pos, lt)
+
+abbrev pub cursor_next : {cap : ℕ} → RingCursor cap → RingCursor cap
+cursor_next c = cursor_next_branch c.0 (eq-or-lt_of_le (le_of_suc-le-suc c.1))
+
+pub cursor_next_in_bounds : {cap : ℕ} (c : RingCursor cap)
+    → cursor_pos (cursor_next c) ≤ cap
+cursor_next_in_bounds c = cursor_in_bounds (cursor_next c)
+
+pub cursor_next_wraps : (cap : ℕ) → cursor_next (cursor_max cap) ≡ cursor_zero cap
+cursor_next_wraps cap = go (eq-or-lt_of_le (le_of_suc-le-suc (cursor_max cap).1))
+  where
+    go : (u : (cap ≡ cap) ⊎ (cap < cap)) → cursor_next_branch cap u ≡ cursor_zero cap
+    go (inl _)  = refl
+    go (inr lt) = absurd (lt_irrefl cap lt)
+
+pub cursor_next_step : {cap : ℕ} (c : RingCursor cap) (lt : cursor_pos c < cap)
+    → cursor_next c ≡ Fin.succ (cursor_pos c, lt)
+cursor_next_step {cap} c lt = go (eq-or-lt_of_le (le_of_suc-le-suc c.1))
+  where
+    go : (u : (c.0 ≡ cap) ⊎ (c.0 < cap)) → cursor_next_branch c.0 u ≡ Fin.succ (c.0, lt)
+    go (inl e)   = absurd (lt_irrefl cap (lt_of_le_of_lt (le_of_eq (sym e)) lt))
+    go (inr lt') = λ i. (suc c.0, suc-le-suc (le_prop lt' lt i))
+
+pub cursor_next_step_pos : {cap : ℕ} (c : RingCursor cap) (lt : cursor_pos c < cap)
+    → cursor_pos (cursor_next c) ≡ suc (cursor_pos c)
+cursor_next_step_pos c lt = ap cursor_pos (cursor_next_step c lt)
+
+abbrev pub cursor_advance : {cap : ℕ} → ℕ → RingCursor cap → RingCursor cap
+cursor_advance zero    c = c
+cursor_advance (suc k) c = cursor_next (cursor_advance k c)
+
+pub cursor_advance_in_bounds : {cap : ℕ} (k : ℕ) (c : RingCursor cap)
+    → cursor_pos (cursor_advance k c) ≤ cap
+cursor_advance_in_bounds k c = cursor_in_bounds (cursor_advance k c)
+
+pub cursor_advance_add : {cap : ℕ} (a b : ℕ) (c : RingCursor cap)
+    → cursor_advance (a + b) c ≡ cursor_advance b (cursor_advance a c)
+cursor_advance_add a zero    c = refl
+cursor_advance_add a (suc b) c = ap cursor_next (cursor_advance_add a b c)
+
+pub cursor_reset_after_advance : {cap : ℕ} (k : ℕ) (c : RingCursor cap)
+    → cursor_reset (cursor_advance k c) ≡ cursor_zero cap
+cursor_reset_after_advance _ _ = refl
+
+abbrev cursor_saturate_branch : {cap : ℕ} (pos : ℕ) → (pos ≡ cap) ⊎ (pos < cap) → RingCursor cap
+cursor_saturate_branch {cap} _   (inl _)  = cursor_max cap
+cursor_saturate_branch       pos (inr lt) = Fin.succ (pos, lt)
+
+abbrev pub cursor_saturate : {cap : ℕ} → RingCursor cap → RingCursor cap
+cursor_saturate c = cursor_saturate_branch c.0 (eq-or-lt_of_le (le_of_suc-le-suc c.1))
+
+pub cursor_saturate_at_max : (cap : ℕ) → cursor_saturate (cursor_max cap) ≡ cursor_max cap
+cursor_saturate_at_max cap = go (eq-or-lt_of_le (le_of_suc-le-suc (cursor_max cap).1))
+  where
+    go : (u : (cap ≡ cap) ⊎ (cap < cap)) → cursor_saturate_branch cap u ≡ cursor_max cap
+    go (inl _)  = refl
+    go (inr lt) = absurd (lt_irrefl cap lt)
+
+pub cursor_single_slot_unique : (c : RingCursor zero) → c ≡ cursor_zero zero
+cursor_single_slot_unique c = go c.0 c.1
+  where
+    go : (k : ℕ) (hk : k < suc zero) → ◌≡◌ {A = RingCursor zero} (k, hk) (cursor_zero zero)
+    go zero    (suc-le-suc zero-le) = refl
+    go (suc k) (suc-le-suc hk)      = absurd (not-suc-le-zero hk)

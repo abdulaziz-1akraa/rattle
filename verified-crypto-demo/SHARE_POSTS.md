@@ -1,50 +1,56 @@
 # Ready-to-Share Posts / Paylaşım Taslakları
 
-Repository Link: `https://github.com/abdulaziz-1akraa/rattle/tree/main/verified-crypto-demo`
+- **Fork Repository:** `https://github.com/abdulaziz-1akraa/rattle`
+- **Verified Crypto & Ring-Buffer Suite:** `https://github.com/abdulaziz-1akraa/rattle/tree/main/verified-crypto-demo`
+- **AnTT Security Auditor & Package CLI (`antt-kit`):** `https://github.com/abdulaziz-1akraa/rattle/tree/main/tools/antt-kit`
+- **VS Code / LSP Extension (`vscode-antt`):** `https://github.com/abdulaziz-1akraa/rattle/tree/main/tools/vscode-antt`
 
 ---
 
 ## 1. LinkedIn (Türkçe)
 
-Anthropic'in yeni açık kaynaklı sistem programlama dili **Rattle** ve kanıt motoru **AnTT**'yi kendi Linux ortamımda sıfırdan derleyip kriptografi üzerinde test ettim.
+Anthropic'in yeni açık kaynaklı sistem programlama dili **Rattle** ve kanıt motoru **AnTT**'yi Linux ortamımda sıfırdan derleyip ekosistemdeki eksik geliştirici araçlarını ve doğrulanmış kriptografi modüllerini açık kaynak olarak geliştirdim.
 
-Birim testleri (unit test) sadece denediğiniz girdilerin çalıştığını gösterir; Rattle ve AnTT ise kodun **tüm olası girdiler için matematiksel olarak hata yapamayacağını** derleme aşamasında kanıtlıyor.
+Birim testleri yalnızca denediğiniz girdilerin çalıştığını gösterir; Rattle ve AnTT ise kodun **tüm olası girdiler için matematiksel olarak hata yapamayacağını** derleme aşamasında kanıtlıyor.
 
-Kendi fork'umda geliştirdiğim `verified-crypto-demo` modülünde şunları uçtan uca doğruladım:
-- Bağımlı tiplerle (`BitVec n`) çalışma zamanı sınır kontrolü (bounds-check) gerektirmeyen sabit genişlikli bit vektörleri,
-- N-bit simetrik XOR akış şifresi (stream cipher) kayıpsız şifreleme/çözme kanıtı,
-- DES, Blowfish ve Twofish'in temelini oluşturan çok turlu **Feistel Blok Şifreleme Ağı**'nın, tek yönlü herhangi bir `F` tur fonksiyonu ve herhangi bir tur sayısı için %100 kayıpsız geri çözüldüğünün matematiksel kanıtı (`feistel_cipher_correct`).
+Geliştirdiğim üç ana modül:
 
-Performans sonuçları oldukça etkileyici:
-- Standart kütüphane + şifreleme kanıtları dahil toplam **87 modül ve 2.204 matematiksel bildirim** soğuk önbellekle **1,70 saniyede**, artımlı önbellekle **0,03 saniyede (30 ms)** sıfır hatayla doğrulandı.
-- Üretilen kanıt terimleri, Aeneas ile doğrulanmış minimal `antt-core` çekirdeğinden de **sıfır aksiyomla (`passed`)** geçti.
+1. **Doğrulanmış Kriptografi ve Bellek Güvenliği Kütüphanesi (`verified-crypto-demo` — 71 matematiksel bildirim):**
+   - Bağımlı tipli sabit uzunluklu bit vektörleri (`BitVec n`), N-bit XOR akış şifresi, ChaCha20/Salsa20 tarzı çok turlu **Rotate-XOR** şifrelemesi ve DES/Blowfish mimarisindeki **Feistel Blok Şifreleme Ağı** için %100 kayıpsız geri çözülme kanıtları,
+   - Derleme anında sınır taşması (buffer overflow) imkânsız halka tampon bellek imleci (`RingCursor`).
 
-Doğrulanmış kaynak kodları ve tek komutluk benchmark script'ini incelemek isteyenler için açık kaynak repo:
+2. **Güvenlik Denetçisi ve Paket Aracı (`tools/antt-kit`):**
+   - Rattle tehdit modelinde (`THREAT_MODEL.md`) belirtilen bayat önbellek (stale cache), gizli aksiyom ve yanıltıcı sözleşme kalıplarını tarayıp hem hızlı paralel çekirdekte hem de Aeneas ile doğrulanmış minimal `antt-core` çekirdeğinde ikili denetim yapan sıfır bağımlılıklı CLI aracı (`init`, `audit`, `bench`).
+
+3. **VS Code & Dil Sunucusu Eklentisi (`tools/vscode-antt`):**
+   - `.antt` dosyaları için sözdizimi renklendirmesi, `antt lsp` entegrasyonu ve anlık kanıt/tip kontrolü sunan hazır editör eklentisi.
+
+Performans ölçümü (Intel Core i7-13620H, WSL2 Linux):
+- Toplam **88 modül ve 2.249 matematiksel bildirim** soğuk önbellekle **1,76 saniyede**, sıcak önbellekle **0,029 saniyede (~60 kat hızlanma)** sıfır hatayla doğrulandı ve tüm 68 açık teorem `antt-core` minimal çekirdeğinden **sıfır aksiyomla (`PASS`)** geçti.
+
+Kaynak kodlar ve araçlar:
 https://github.com/abdulaziz-1akraa/rattle/tree/main/verified-crypto-demo
+https://github.com/abdulaziz-1akraa/rattle/tree/main/tools
 
-#Anthropic #Rattle #FormalVerification #Rust #SystemsProgramming #Cryptography #AI
+#Anthropic #Rattle #FormalVerification #Rust #SystemsProgramming #Cryptography #OpenSource
 
 ---
 
-## 2. LinkedIn / Reddit / Hacker News (English)
+## 2. LinkedIn / Reddit (`r/rust`, `r/ProgrammingLanguages`) / Hacker News (`Show HN`) — English
 
-**Title:** Formally verifying a multi-round Feistel block cipher & N-bit stream cipher in Anthropic's new AnTT / Rattle toolchain (2,204 declarations checked in 1.70s cold / 30ms warm)
+**Title:** Show HN: Developer tooling (`antt-kit`, VS Code LSP extension) and 71 verified crypto & ring-buffer proofs for Anthropic's new Rattle / AnTT toolchain
 
-I compiled Anthropic's newly open-sourced **AnTT** cubical proof assistant (the verification engine behind the **Rattle** systems language) from source on WSL2 Linux and built a self-contained cryptographic verification showcase:
+After building Anthropic's newly open-sourced **AnTT** cubical proof assistant from source on Linux, I put together three missing ecosystem pieces on top of the repository:
 
-- Dependently-typed `BitVec n` eliminating runtime key/block length checks,
-- Full XOR algebra & N-bit stream cipher round-trip proof (`stream_roundtrip`),
-- Structural induction proof (`feistel_cipher_correct`) that an arbitrary-round Feistel network recovers any `(L, R)` plaintext block for *any* arbitrary one-way round function `F` and key schedule,
-- Dual-checked by both AnTT's parallel fast kernel (**87 modules / 2,204 declarations in 1.70s cold, 0.03s cached**) and `antt-core` (minimal reference kernel: `passed`, `axioms: none`, `native: 0`).
+1. **`verified-crypto-demo/` (71 admitted declarations, 0 axioms, 0 holes):**
+   - Dependently-typed `BitVec n`, N-bit XOR stream cipher, arbitrary `k`-bit circular rotation inverses, multi-round Rotate-XOR cipher, multi-round **Feistel block cipher** invertibility for arbitrary one-way round functions, and a compile-time bounded `RingCursor` (`Fin (cap + 1)`).
+2. **`tools/antt-kit/` (Zero-dependency package scaffolder, benchmark runner & threat-model auditor):**
+   - Mitigates the stale-cache, custom-axiom, and uppercase pattern-capture hazards documented in Rattle's `THREAT_MODEL.md` by combining static hazard scanning, isolated `ANTT_CACHE_DIR` runs, and secondary re-verification of every public theorem via `antt-core --kernel proved`.
+3. **`tools/vscode-antt/` (VS Code / Cursor extension):**
+   - Packages AnTT's TextMate grammar with `antt lsp` stdio support and a zero-dependency CLI diagnostics/hover fallback.
 
-Code & reproducible benchmark script:
-https://github.com/abdulaziz-1akraa/rattle/tree/main/verified-crypto-demo
+On an i7-13620H (WSL2 Linux), all **88 modules / 2,249 declarations** check in **1.76s cold** and **29ms warm (60.3x speedup)**, with all 68 public symbols passing `antt-core --kernel proved` in **0.28s**.
 
----
-
-## 3. X (Twitter)
-
-Anthropic'in yeni sistem dili Rattle'ın kanıt motoru AnTT'yi Linux'ta sıfırdan derleyip çok turlu Feistel blok şifreleme ve N-bit akış şifresi doğrulaması yazdım.
-
-2.204 matematiksel bildirim soğuk önbellekle 1.70 sn, sıcak önbellekle 30 ms'de sıfır hatayla doğrulandı:
-https://github.com/abdulaziz-1akraa/rattle/tree/main/verified-crypto-demo
+Repo links:
+- Proofs & benchmarks: https://github.com/abdulaziz-1akraa/rattle/tree/main/verified-crypto-demo
+- Tooling (`antt-kit` & `vscode-antt`): https://github.com/abdulaziz-1akraa/rattle/tree/main/tools

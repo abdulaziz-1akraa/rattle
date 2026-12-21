@@ -1,0 +1,84 @@
+{
+  "name": "antt-language-support",
+  "displayName": "AnTT Language Support",
+  "description": "Syntax highlighting, LSP integration, and zero-dependency typechecking and hover for AnTT (.antt, .core.antt).",
+  "version": "0.1.0",
+  "publisher": "abdulaziz-1akraa",
+  "author": {
+    "name": "Abdulaziz Akraa",
+    "url": "https://github.com/abdulaziz-1akraa"
+  },
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "keywords": [
+    "antt",
+    "rattle",
+    "dependent-types",
+    "type-theory",
+    "formal-verification"
+  ],
+  "activationEvents": [
+    "onLanguage:antt"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "antt",
+        "aliases": [
+          "AnTT",
+          "antt"
+        ],
+        "extensions": [
+          ".antt",
+          ".core.antt"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "antt",
+        "scopeName": "source.antt",
+        "path": "./syntaxes/antt.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "antt.checkCurrentFile",
+        "title": "AnTT: Check Current File"
+      },
+      {
+        "command": "antt.restartServer",
+        "title": "AnTT: Restart Language Support"
+      },
+      {
+        "command": "antt.showOutput",
+        "title": "AnTT: Show Output Channel"
+      }
+    ],
+    "configuration": {
+      "title": "AnTT",
+      "properties": {
+        "antt.executablePath": {
+          "type": "string",
+          "default": "antt",
+          "description": "Path to the AnTT CLI executable (`antt`). Used for `antt lsp` as well as the built-in `antt check` and `antt info` fallback."
+        },
+        "antt.enableLsp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Connect to `antt lsp` when `vscode-languageclient` is installed; falls back automatically to zero-dependency `antt check` diagnostics and `antt info` hover otherwise."
+        }
+      }
+    }
+  },
+  "optionalDependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

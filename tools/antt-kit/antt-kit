@@ -1,0 +1,1164 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Author: Abdulaziz Akraa (abdulaziz-1akraa)
+"""antt-kit: Zero-dependency package scaffolder, threat-model auditor, and benchmark CLI for AnTT."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+SCRIPT_PATH = Path(__file__).resolve()
+REPO_ROOT = SCRIPT_PATH.parents[2]
+DEFAULT_STD_PATH = REPO_ROOT / "antt" / "lib"
+DEFAULT_ANTT_BIN = REPO_ROOT / "antt" / "target" / "release" / "antt"
+DEFAULT_ANTT_CORE_BIN = REPO_ROOT / "antt" / "target" / "release" / "antt-core"
+
+ANTT_KEYWORDS: Set[str] = {
+    "abbrev",
+    "abstract",
+    "axiom",
+    "coe",
+    "com",
+    "data",
+    "do",
+    "elim",
+    "else",
+    "ensures",
+    "fn",
+    "from",
+    "ghost",
+    "hcom",
+    "if",
+    "impl",
+    "in",
+    "infix",
+    "infixl",
+    "infixr",
+    "instance",
+    "let",
+    "match",
+    "mod",
+    "mutual",
+    "notation",
+    "of",
+    "opaque",
+    "open",
+    "pattern",
+    "postfix",
+    "prefix",
+    "private",
+    "pub",
+    "record",
+    "requires",
+    "return",
+    "ruleset",
+    "struct",
+    "syntax",
+    "then",
+    "Type",
+    "unfold",
+    "unfoldable",
+    "unfolding",
+    "use",
+    "where",
+    "with",
+}
+
+
+@dataclass(frozen=True)
+class Hazard:
+    kind: str
+    rel_path: str
+    line: int
+    col: int
+    message: str
+
+
+@dataclass
+class CheckSummary:
+    returncode: int
+    wall_seconds: float
+    reported_seconds: Optional[float]
+    libraries: int
+    modules: int
+    admitted: int
+    not_admitted: int
+    rejected: int
+    holes: int
+    verdict: str
+    axioms: List[str]
+    native_extensions: List[str]
+    raw_output: str
+
+
+@dataclass
+class CoreSummary:
+    returncode: int
+    wall_seconds: float
+    modules_checked: int
+    items_checked: int
+    shown_symbols: int
+    symbol_axioms: Dict[str, str]
+    native_items: int
+    passed: bool
+    raw_output: str
+
+
+def resolve_binary(cli_override: Optional[str], env_var: str, default_path: Path, exe_name: str) -> Optional[str]:
+    if cli_override:
+        p = Path(cli_override).expanduser().resolve()
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+    env_val = os.environ.get(env_var)
+    if env_val:
+        p = Path(env_val).expanduser().resolve()
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+    if default_path.is_file() and os.access(default_path, os.X_OK):
+        return str(default_path)
+    return shutil.which(exe_name)
+
+
+def sanitize_lib_name(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", raw.strip())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    if not cleaned:
+        cleaned = "antt_pkg"
+    if cleaned[0].isdigit():
+        cleaned = f"pkg_{cleaned}"
+    return cleaned
+
+
+def strip_comments_and_strings(text: str) -> str:
+    """Replace comments (-- ..., {- ... -}) and string literal contents with spaces, preserving line/col offsets."""
+    out: List[str] = []
+    n = len(text)
+    i = 0
+    in_string = False
+    in_line_comment = False
+    block_depth = 0
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+                out.append("\n")
+            else:
+                out.append(" ")
+            i += 1
+        elif block_depth > 0:
+            if ch == "{" and nxt == "-":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif ch == "-" and nxt == "}":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+        elif in_string:
+            if ch == "\\" and i + 1 < n:
+                out.append(" ")
+                out.append("\n" if nxt == "\n" else " ")
+                i += 2
+            elif ch == '"':
+                in_string = False
+                out.append('"')
+                i += 1
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+        else:
+            if ch == '"':
+                in_string = True
+                out.append('"')
+                i += 1
+            elif ch == "{" and nxt == "-":
+                block_depth = 1
+                out.append("  ")
+                i += 2
+            elif ch == "-" and nxt == "-":
+                in_line_comment = True
+                out.append("  ")
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+
+    return "".join(out)
+
+
+def offset_to_line_col(text: str, offset: int) -> Tuple[int, int]:
+    line = text.count("\n", 0, offset) + 1
+    last_nl = text.rfind("\n", 0, offset)
+    col = offset + 1 if last_nl == -1 else offset - last_nl
+    return line, col
+
+
+def iter_source_files(project_dir: Path) -> List[Path]:
+    files: List[Path] = []
+    for root, dirs, filenames in os.walk(project_dir):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in {"target", "bazel-out"})
+        for fname in sorted(filenames):
+            if fname.endswith(".antt") or fname.endswith(".rt"):
+                files.append(Path(root) / fname)
+    return files
+
+
+def collect_declared_constructors(antt_files: Sequence[Path], stripped_map: Dict[Path, str]) -> Set[str]:
+    ctors: Set[str] = set()
+    data_hdr_re = re.compile(r"^(?P<ind>\s*)(?:pub\s+)?data\b.*\bwhere\s*$")
+    ctor_line_re = re.compile(r"^(?P<ind>\s+)(?P<name>[A-Za-z_][A-Za-z0-9_'-]*)\s*:")
+    for path in antt_files:
+        lines = stripped_map[path].splitlines()
+        data_indent: Optional[int] = None
+        for line in lines:
+            if not line.strip():
+                continue
+            m_hdr = data_hdr_re.match(line)
+            if m_hdr:
+                data_indent = len(m_hdr.group("ind"))
+                continue
+            if data_indent is not None:
+                cur_indent = len(line) - len(line.lstrip(" "))
+                if cur_indent <= data_indent:
+                    data_indent = None
+                else:
+                    m_ctor = ctor_line_re.match(line)
+                    if m_ctor:
+                        ctors.add(m_ctor.group("name"))
+    return ctors
+
+
+def is_suspicious_upper_pattern_var(ctor: str, arg: str, declared_ctors: Set[str]) -> bool:
+    if ctor in ANTT_KEYWORDS or arg in ANTT_KEYWORDS:
+        return False
+    # ALL-CAPS identifier (e.g., LIMIT, MAX_SIZE, EOF) inside a constructor pattern always binds a fresh variable
+    if len(arg) >= 2 and re.match(r"^[A-Z][A-Z0-9_]+$", arg) and arg not in declared_ctors:
+        return True
+    # Capitalized constructor (e.g., Some, Ok) applied to a single uppercase-initial identifier not declared as a ctor
+    ctor_leaf = ctor.split(".")[-1].split(":")[-1]
+    if ctor_leaf and ctor_leaf[0].isupper() and re.match(r"^[A-Z][A-Za-z0-9_]*$", arg) and arg not in declared_ctors:
+        return True
+    return False
+
+
+def check_pattern_fragment(
+    fragment: str,
+    base_col: int,
+    line_no: int,
+    rel_path: str,
+    declared_ctors: Set[str],
+    allow_bare_app: bool,
+    seen: Set[Tuple[str, int, int]],
+    hazards: List[Hazard],
+) -> None:
+    ident_re = r"[A-Za-z_][A-Za-z0-9_'.:]*"
+    # 1) Rust/Rattle tuple-style constructor pattern: Some(LIMIT)
+    for m in re.finditer(rf"\b(?P<ctor>{ident_re})\s*\(\s*(?P<arg>[A-Z][A-Za-z0-9_]*)\s*\)", fragment):
+        ctor, arg = m.group("ctor"), m.group("arg")
+        if is_suspicious_upper_pattern_var(ctor, arg, declared_ctors):
+            col = base_col + m.start("arg")
+            key = (rel_path, line_no, col)
+            if key not in seen:
+                seen.add(key)
+                hazards.append(
+                    Hazard(
+                        kind="pattern",
+                        rel_path=rel_path,
+                        line=line_no,
+                        col=col,
+                        message=(
+                            f"uppercase pattern binding '{arg}' inside constructor '{ctor}' "
+                            f"silently matches any value (THREAT_MODEL.md)"
+                        ),
+                    )
+                )
+
+    # 2) Parenthesized ML/AnTT constructor application: (Some LIMIT) or (BitVec.cons LIMIT xs)
+    for m in re.finditer(r"\((?P<inner>[^()]+)\)", fragment):
+        inner = m.group("inner")
+        tokens = list(re.finditer(r"[^\s,]+", inner))
+        if len(tokens) >= 2 and re.match(rf"^{ident_re}$", tokens[0].group(0)):
+            ctor = tokens[0].group(0)
+            for tok in tokens[1:]:
+                arg = tok.group(0)
+                if is_suspicious_upper_pattern_var(ctor, arg, declared_ctors):
+                    col = base_col + m.start("inner") + tok.start()
+                    key = (rel_path, line_no, col)
+                    if key not in seen:
+                        seen.add(key)
+                        hazards.append(
+                            Hazard(
+                                kind="pattern",
+                                rel_path=rel_path,
+                                line=line_no,
+                                col=col,
+                                message=(
+                                    f"uppercase pattern binding '{arg}' inside constructor '{ctor}' "
+                                    f"silently matches any value (THREAT_MODEL.md)"
+                                ),
+                            )
+                        )
+
+    # 3) Bare constructor application in branch arms or let-bindings: [ Some LIMIT ↦ ... ] or let Some LIMIT = ...
+    if allow_bare_app:
+        tokens = list(re.finditer(r"[^\s,()]+", fragment))
+        if len(tokens) >= 2 and re.match(rf"^{ident_re}$", tokens[0].group(0)):
+            ctor = tokens[0].group(0)
+            for tok in tokens[1:]:
+                arg = tok.group(0)
+                if is_suspicious_upper_pattern_var(ctor, arg, declared_ctors):
+                    col = base_col + tok.start()
+                    key = (rel_path, line_no, col)
+                    if key not in seen:
+                        seen.add(key)
+                        hazards.append(
+                            Hazard(
+                                kind="pattern",
+                                rel_path=rel_path,
+                                line=line_no,
+                                col=col,
+                                message=(
+                                    f"uppercase pattern binding '{arg}' inside constructor '{ctor}' "
+                                    f"silently matches any value (THREAT_MODEL.md)"
+                                ),
+                            )
+                        )
+
+
+def scan_source_hazards(project_dir: Path, allowed_axioms: Set[str]) -> Tuple[int, List[Hazard]]:
+    src_files = iter_source_files(project_dir)
+    antt_files = [p for p in src_files if p.suffix == ".antt"]
+    stripped_map: Dict[Path, str] = {}
+    for p in src_files:
+        stripped_map[p] = strip_comments_and_strings(p.read_text(encoding="utf-8"))
+
+    declared_ctors = collect_declared_constructors(antt_files, stripped_map)
+    hazards: List[Hazard] = []
+    seen_patterns: Set[Tuple[str, int, int]] = set()
+
+    # Check antt-project.json for configured axioms
+    proj_file = project_dir / "antt-project.json"
+    if proj_file.is_file():
+        try:
+            proj_cfg = json.loads(proj_file.read_text(encoding="utf-8"))
+            cfg_axioms = proj_cfg.get("axioms", [])
+            if isinstance(cfg_axioms, list):
+                for ax in cfg_axioms:
+                    if str(ax) not in allowed_axioms:
+                        hazards.append(
+                            Hazard(
+                                kind="axiom",
+                                rel_path="antt-project.json",
+                                line=1,
+                                col=1,
+                                message=f"project file enables axiom '{ax}'",
+                            )
+                        )
+        except json.JSONDecodeError:
+            pass
+
+    axiom_re = re.compile(r"^[ \t]*(?:(?:pub|private)[ \t]+)?axiom\b[ \t]*(?:pub\b[ \t]*)?([^\s:({⦃]*)", re.MULTILINE)
+    probe_re = re.compile(r"\{!")
+    hole_re = re.compile(r"(?<![^\s(\[{|,=;:])\?(?:[A-Za-z_][A-Za-z0-9_'-]*)?(?=[\s)\]}|,;:]|$)")
+    standalone_eq_re = re.compile(r"(?<![=!<>:])=(?![=>])")
+    branch_arm_re = re.compile(r"(?:[\[\|{]|^\s*\|)\s*(?P<pat>[^\[\]|{}↦=]+?)\s*(?:↦|=>)")
+    let_pat_re = re.compile(r"\blet\s+(?P<pat>[^=:;]+?)\s*(?<![=!<>:])=(?![=>])")
+
+    for path in src_files:
+        rel_path = str(path.relative_to(project_dir))
+        stripped = stripped_map[path]
+
+        if path.suffix == ".antt":
+            for m in axiom_re.finditer(stripped):
+                ax_name = m.group(1) or "<unnamed>"
+                if ax_name not in allowed_axioms:
+                    line_no, col_no = offset_to_line_col(stripped, m.start())
+                    hazards.append(
+                        Hazard(
+                            kind="axiom",
+                            rel_path=rel_path,
+                            line=line_no,
+                            col=col_no,
+                            message=f"custom axiom declaration '{ax_name}' voids proof guarantees if inconsistent",
+                        )
+                    )
+
+            for m in probe_re.finditer(stripped):
+                line_no, col_no = offset_to_line_col(stripped, m.start())
+                hazards.append(
+                    Hazard(
+                        kind="hole",
+                        rel_path=rel_path,
+                        line=line_no,
+                        col=col_no,
+                        message="unfilled probe hole '{! ... !}'",
+                    )
+                )
+
+            for m in hole_re.finditer(stripped):
+                line_no, col_no = offset_to_line_col(stripped, m.start())
+                hazards.append(
+                    Hazard(
+                        kind="hole",
+                        rel_path=rel_path,
+                        line=line_no,
+                        col=col_no,
+                        message=f"unfilled proof hole '{m.group(0)}'",
+                    )
+                )
+
+        # Misleading constructor pattern bindings (THREAT_MODEL.md: e.g., `Some LIMIT`)
+        for idx, sline in enumerate(stripped.splitlines(), start=1):
+            if not sline.strip():
+                continue
+
+            # 1) Case / elim / match branch arms: `[ Some LIMIT ↦ ... ]` or `| Some LIMIT => ...`
+            for m_arm in branch_arm_re.finditer(sline):
+                check_pattern_fragment(
+                    fragment=m_arm.group("pat"),
+                    base_col=m_arm.start("pat") + 1,
+                    line_no=idx,
+                    rel_path=rel_path,
+                    declared_ctors=declared_ctors,
+                    allow_bare_app=True,
+                    seen=seen_patterns,
+                    hazards=hazards,
+                )
+
+            # 2) Destructuring let bindings without type annotation: `let Some LIMIT = ...`
+            for m_let in let_pat_re.finditer(sline):
+                check_pattern_fragment(
+                    fragment=m_let.group("pat"),
+                    base_col=m_let.start("pat") + 1,
+                    line_no=idx,
+                    rel_path=rel_path,
+                    declared_ctors=declared_ctors,
+                    allow_bare_app=True,
+                    seen=seen_patterns,
+                    hazards=hazards,
+                )
+
+            # 3) Function / lemma equation LHS patterns in .antt: `foo (Some LIMIT) = ...`
+            if path.suffix == ".antt":
+                m_eq = standalone_eq_re.search(sline)
+                if m_eq:
+                    lhs = sline[: m_eq.start()]
+                    first_tok_m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_'-]*)", lhs)
+                    first_tok = first_tok_m.group(1) if first_tok_m else ""
+                    if (
+                        ":" not in lhs
+                        and first_tok
+                        and first_tok not in {"data", "record", "mod", "from", "use", "open", "let", "syntax", "notation"}
+                    ):
+                        check_pattern_fragment(
+                            fragment=lhs,
+                            base_col=1,
+                            line_no=idx,
+                            rel_path=rel_path,
+                            declared_ctors=declared_ctors,
+                            allow_bare_app=False,
+                            seen=seen_patterns,
+                            hazards=hazards,
+                        )
+
+    return len(src_files), hazards
+
+
+def load_project_config(project_dir: Path) -> Dict[str, object]:
+    proj_file = project_dir / "antt-project.json"
+    if not proj_file.is_file():
+        raise FileNotFoundError(f"Missing antt-project.json in {project_dir}")
+    return json.loads(proj_file.read_text(encoding="utf-8"))
+
+
+def discover_pub_definitions(
+    project_dir: Path,
+    lib_name: str,
+    src_dir: Path,
+    antt_bin: Optional[str],
+    cache_dir: Optional[Path],
+) -> List[str]:
+    """Discover `pub` definitions/theorems in `<project_dir>/src/**/*.antt` for `antt-core --show`."""
+    candidates: List[str] = []
+    seen: Set[str] = set()
+
+    if not src_dir.is_dir():
+        return candidates
+
+    block_skip_re = re.compile(r"^(?P<ind>\s*)(?:pub\s+)?(?:data|record)\b.*\bwhere\s*$")
+    pub_def_re = re.compile(
+        r"^(?P<ind>\s*)(?:(?:abbrev|abstract|opaque|instance|unfoldable)\s+)*pub\s+"
+        r"(?:(?:abbrev|abstract|opaque|instance|unfoldable)\s+)*"
+        r"(?!(?:data|record|mod|from|use|axiom|open|ruleset|syntax|notation|infix|infixl|infixr|prefix|postfix)\b)"
+        r"(?P<name>[^\s:{⦃(]+)"
+    )
+
+    for antt_file in sorted(src_dir.rglob("*.antt")):
+        rel_no_ext = antt_file.relative_to(src_dir).with_suffix("")
+        parts = list(rel_no_ext.parts)
+        module_name = lib_name if parts == ["Lib"] else ".".join([lib_name] + parts)
+
+        stripped = strip_comments_and_strings(antt_file.read_text(encoding="utf-8"))
+        skip_indent: Optional[int] = None
+
+        for line in stripped.splitlines():
+            if not line.strip():
+                continue
+            cur_indent = len(line) - len(line.lstrip(" "))
+            if skip_indent is not None:
+                if cur_indent <= skip_indent:
+                    skip_indent = None
+                else:
+                    continue
+
+            m_skip = block_skip_re.match(line)
+            if m_skip:
+                skip_indent = len(m_skip.group("ind"))
+                continue
+
+            m_pub = pub_def_re.match(line)
+            if m_pub:
+                sym = f"{module_name}.{m_pub.group('name')}"
+                if sym not in seen:
+                    seen.add(sym)
+                    candidates.append(sym)
+
+    # Cross-check against compiled .oantt metadata if available so data/record/re-exports never slip into --show
+    if antt_bin and cache_dir and cache_dir.is_dir():
+        oantt_files = sorted(
+            p for p in cache_dir.glob(f"{lib_name}*.oantt") if p.stem == lib_name or p.stem.startswith(f"{lib_name}.")
+        )
+        if oantt_files:
+            env = dict(os.environ)
+            env["TERM"] = "dumb"
+            proc = subprocess.run(
+                [antt_bin, "print", "--json", *[str(p) for p in oantt_files]],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                compiled_defs: Set[str] = set()
+                raw = proc.stdout.strip()
+                docs: List[Dict[str, object]] = []
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, list):
+                        docs.extend(d for d in parsed if isinstance(d, dict))
+                    elif isinstance(parsed, dict):
+                        docs.append(parsed)
+                except json.JSONDecodeError:
+                    for line in raw.splitlines():
+                        line = line.strip()
+                        if line.startswith("{"):
+                            try:
+                                d = json.loads(line)
+                                if isinstance(d, dict):
+                                    docs.append(d)
+                            except json.JSONDecodeError:
+                                pass
+
+                for doc in docs:
+                    file_str = str(doc.get("file", ""))
+                    mod_stem = Path(file_str).stem if file_str else ""
+                    holds = doc.get("holds", [])
+                    if mod_stem and isinstance(holds, list):
+                        for item in holds:
+                            if isinstance(item, dict) and item.get("kind") == "definition" and item.get("pub") is True:
+                                name = item.get("name")
+                                if isinstance(name, str):
+                                    compiled_defs.add(f"{mod_stem}.{name}")
+
+                if compiled_defs:
+                    candidates = [c for c in candidates if c in compiled_defs]
+
+    return candidates
+
+
+def run_antt_check(
+    antt_bin: str,
+    project_dir: Path,
+    cache_dir: Path,
+    allow_axioms: Sequence[str] = (),
+    allow_native_ext: Sequence[str] = (),
+    use_report_metadata: bool = False,
+) -> CheckSummary:
+    env = dict(os.environ)
+    env["ANTT_CACHE_DIR"] = str(cache_dir.resolve())
+    env["TERM"] = "dumb"
+
+    cmd: List[str] = [antt_bin, "check"]
+    if allow_axioms:
+        cmd.extend(["--allow-axioms", ",".join(allow_axioms)])
+    if allow_native_ext:
+        cmd.extend(["--allow-native-ext", ",".join(allow_native_ext)])
+    cmd.append(str(project_dir))
+
+    t0 = time.perf_counter()
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    wall = time.perf_counter() - t0
+    combined = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
+
+    libraries = 0
+    modules = 0
+    admitted = 0
+    not_admitted = 0
+    rejected = 0
+    holes = 0
+    reported_seconds: Optional[float] = None
+
+    file_re = re.compile(r":\s*(\d+)\s+declaration\(s\)\s+admitted,\s*(\d+)\s+rejected,\s*(\d+)\s+with\s+holes")
+    together_re = re.compile(
+        r":\s*(\d+)\s+librar(?:y|ies)\s+checked\s+together:\s*(\d+)\s+module\(s\).*?,\s*"
+        r"(\d+)\s+declaration\(s\)\s+admitted,\s*(\d+)\s+not,\s*in\s+([0-9.]+)\s*s"
+    )
+    single_lib_re = re.compile(
+        r":\s*library\s+`[^`]+`:\s*(\d+)\s+module\(s\).*?,\s*(\d+)\s+declaration\(s\)\s+admitted,\s*(\d+)\s+not"
+    )
+
+    for line in combined.splitlines():
+        m_file = file_re.search(line)
+        if m_file:
+            rejected += int(m_file.group(2))
+            holes += int(m_file.group(3))
+        m_tog = together_re.search(line)
+        if m_tog:
+            libraries = int(m_tog.group(1))
+            modules = int(m_tog.group(2))
+            admitted = int(m_tog.group(3))
+            not_admitted = int(m_tog.group(4))
+            reported_seconds = float(m_tog.group(5))
+        elif modules == 0:
+            m_lib = single_lib_re.search(line)
+            if m_lib:
+                libraries = 1
+                modules = int(m_lib.group(1))
+                admitted = int(m_lib.group(2))
+                not_admitted = int(m_lib.group(3))
+
+    verdict = "accepted" if proc.returncode == 0 and not_admitted == 0 and rejected == 0 and holes == 0 else "rejected"
+    axioms: List[str] = []
+    native_exts: List[str] = []
+
+    if use_report_metadata and proc.returncode == 0:
+        rep_cmd: List[str] = [antt_bin, "report"]
+        if allow_axioms:
+            rep_cmd.extend(["--allow-axioms", ",".join(allow_axioms)])
+        if allow_native_ext:
+            rep_cmd.extend(["--allow-native-ext", ",".join(allow_native_ext)])
+        rep_cmd.append(str(project_dir))
+        rep_proc = subprocess.run(rep_cmd, capture_output=True, text=True, env=env)
+        if rep_proc.returncode == 0 and rep_proc.stdout.strip():
+            try:
+                rep_doc = json.loads(rep_proc.stdout)
+                if isinstance(rep_doc, dict):
+                    if isinstance(rep_doc.get("verdict"), str):
+                        verdict = rep_doc["verdict"]
+                    raw_ax = rep_doc.get("axioms", [])
+                    if isinstance(raw_ax, list):
+                        for entry in raw_ax:
+                            if isinstance(entry, dict) and "name" in entry:
+                                axioms.append(str(entry["name"]))
+                            elif isinstance(entry, str):
+                                axioms.append(entry)
+                    trust = rep_doc.get("trust", {})
+                    if isinstance(trust, dict) and isinstance(trust.get("native_extensions"), list):
+                        native_exts = [str(x) for x in trust["native_extensions"]]
+            except json.JSONDecodeError:
+                pass
+
+    return CheckSummary(
+        returncode=proc.returncode,
+        wall_seconds=wall,
+        reported_seconds=reported_seconds,
+        libraries=libraries,
+        modules=modules,
+        admitted=admitted,
+        not_admitted=not_admitted,
+        rejected=rejected,
+        holes=holes,
+        verdict=verdict,
+        axioms=axioms,
+        native_extensions=native_exts,
+        raw_output=combined,
+    )
+
+
+def run_antt_core(
+    antt_core_bin: str,
+    cache_dir: Path,
+    symbols: Sequence[str] = (),
+    allow_axioms: Sequence[str] = (),
+    allow_native_ext: Sequence[str] = (),
+) -> CoreSummary:
+    env = dict(os.environ)
+    env["TERM"] = "dumb"
+
+    cmd: List[str] = [antt_core_bin, "--kernel", "proved"]
+    if allow_axioms:
+        cmd.extend(["--allow-axioms", ",".join(allow_axioms)])
+    if allow_native_ext:
+        cmd.extend(["--allow-native-ext", ",".join(allow_native_ext)])
+    for sym in symbols:
+        cmd.extend(["--show", sym])
+    cmd.append(str(cache_dir.resolve()))
+
+    t0 = time.perf_counter()
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    wall = time.perf_counter() - t0
+    combined = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
+
+    modules_checked = 0
+    items_checked = 0
+    native_items = 0
+    requested_set = set(symbols)
+    verified_symbols: Set[str] = set()
+    symbol_axioms: Dict[str, str] = {}
+    last_sym: Optional[str] = None
+
+    mod_re = re.compile(r":\s*(\d+)\s+modules\s+checked;")
+    items_re = re.compile(r"^checked:\s*(\d+)\s+items\b")
+    native_hdr_re = re.compile(r"items that took an answer from native code:\s*(\d+)")
+    sym_hdr_re = re.compile(r'^"([^"]+)"\s*(?:\{[^}]*\})?\s*:')
+    rests_re = re.compile(
+        r"^--\s*it rests on\s+\d+\s+other items;\s*items that took an answer from native code:\s*(\d+);\s*axioms:\s*(.+)$"
+    )
+
+    lines = combined.splitlines()
+    for line in lines:
+        s = line.strip()
+        m_mod = mod_re.search(s)
+        if m_mod:
+            modules_checked = int(m_mod.group(1))
+        m_it = items_re.match(s)
+        if m_it:
+            items_checked = int(m_it.group(1))
+        m_nat = native_hdr_re.search(s)
+        if m_nat:
+            native_items = max(native_items, int(m_nat.group(1)))
+        m_sym = sym_hdr_re.match(s)
+        if m_sym:
+            last_sym = m_sym.group(1)
+            if last_sym in requested_set:
+                verified_symbols.add(last_sym)
+        m_rest = rests_re.match(s)
+        if m_rest and last_sym:
+            native_items = max(native_items, int(m_rest.group(1)))
+            symbol_axioms[last_sym] = m_rest.group(2).strip()
+
+    passed_line = any(line.strip() == "passed" for line in reversed(lines[-5:])) if lines else False
+    passed = proc.returncode == 0 and passed_line
+
+    return CoreSummary(
+        returncode=proc.returncode,
+        wall_seconds=wall,
+        modules_checked=modules_checked,
+        items_checked=items_checked,
+        shown_symbols=len(verified_symbols) if symbols else 0,
+        symbol_axioms=symbol_axioms,
+        native_items=native_items,
+        passed=passed,
+        raw_output=combined,
+    )
+
+
+def detect_cpu_model() -> str:
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.lower().startswith("model name"):
+                parts = line.split(":", 1)
+                if len(parts) == 2 and parts[1].strip():
+                    return parts[1].strip()
+    return platform.processor() or platform.machine()
+
+
+SAMPLE_ANTT_TEMPLATE = """-- SPDX-License-Identifier: Apache-2.0
+-- Starter verified module generated by antt-kit
+
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub neg : Bool → Bool
+neg false = true
+neg true  = false
+
+pub neg_involutive : (b : Bool) → neg (neg b) ≡ b
+neg_involutive false = refl
+neg_involutive true  = refl
+
+abbrev pub append : {A : Type 0} → List A → List A → List A
+append []       ys = ys
+append (x ∷ xs) ys = x ∷ append xs ys
+
+pub append_nil_right : {A : Type 0} (xs : List A) → append xs [] ≡ xs
+append_nil_right []       = refl
+append_nil_right (x ∷ xs) = λ i. x ∷ append_nil_right xs i
+
+pub append_assoc : {A : Type 0} (xs ys zs : List A)
+    → append (append xs ys) zs ≡ append xs (append ys zs)
+append_assoc []       ys zs = refl
+append_assoc (x ∷ xs) ys zs = λ i. x ∷ append_assoc xs ys zs i
+"""
+
+GITIGNORE_TEMPLATE = """.cache/
+.antt-cache/
+*.oantt
+*.iantt
+*.verdict.axioms
+"""
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    target_dir = Path(args.target_dir).expanduser().resolve()
+    lib_name = sanitize_lib_name(args.name) if args.name else sanitize_lib_name(target_dir.name)
+    std_mount = args.std_path if args.std_path else str(DEFAULT_STD_PATH)
+
+    proj_json_path = target_dir / "antt-project.json"
+    if proj_json_path.exists() and not args.force:
+        print(
+            f"[antt-kit init] Error: {proj_json_path} already exists (pass --force to overwrite).",
+            file=sys.stderr,
+        )
+        return 1
+
+    src_dir = target_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+
+    proj_config = {
+        "name": lib_name,
+        "mounts": {
+            "std": std_mount,
+        },
+    }
+    proj_json_path.write_text(json.dumps(proj_config, indent=2) + "\n", encoding="utf-8")
+    (src_dir / "Lib.antt").write_text("pub mod Sample\n", encoding="utf-8")
+    (src_dir / "Sample.antt").write_text(SAMPLE_ANTT_TEMPLATE, encoding="utf-8")
+    (target_dir / ".gitignore").write_text(GITIGNORE_TEMPLATE, encoding="utf-8")
+
+    print(f"[antt-kit init] Scaffolded AnTT package '{lib_name}' at {target_dir}")
+    print(f"  - antt-project.json (mounts.std -> {std_mount})")
+    print("  - src/Lib.antt")
+    print("  - src/Sample.antt (5 verified pub definitions/theorems)")
+    print("  - .gitignore")
+    return 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    project_dir = Path(args.project_dir).expanduser().resolve()
+    if not project_dir.is_dir():
+        print(f"[antt-kit audit] Error: project directory not found: {project_dir}", file=sys.stderr)
+        return 2
+
+    try:
+        proj_cfg = load_project_config(project_dir)
+    except (FileNotFoundError, json.JSONDecodeError) as exc:
+        print(f"[antt-kit audit] Error: {exc}", file=sys.stderr)
+        return 2
+
+    lib_name = str(proj_cfg.get("name", project_dir.name))
+    src_rel = str(proj_cfg.get("src", "src"))
+    src_dir = (project_dir / src_rel).resolve()
+
+    antt_bin = resolve_binary(args.antt_bin, "ANTT_BIN", DEFAULT_ANTT_BIN, "antt")
+    if not antt_bin:
+        print("[antt-kit audit] Error: could not locate 'antt' executable (set --antt-bin or ANTT_BIN).", file=sys.stderr)
+        return 2
+
+    antt_core_bin: Optional[str] = None
+    if not args.no_core:
+        antt_core_bin = resolve_binary(args.antt_core_bin, "ANTT_CORE_BIN", DEFAULT_ANTT_CORE_BIN, "antt-core")
+        if not antt_core_bin:
+            print(
+                "[antt-kit audit] Error: could not locate 'antt-core' executable (set --antt-core-bin or pass --no-core).",
+                file=sys.stderr,
+            )
+            return 2
+
+    allowed_axioms: List[str] = [a.strip() for a in args.allow_axioms.split(",") if a.strip()] if args.allow_axioms else []
+    allowed_axioms_set = set(allowed_axioms)
+
+    cfg_native = proj_cfg.get("native-extensions", [])
+    cli_native = [e.strip() for e in args.allow_native_ext.split(",") if e.strip()] if args.allow_native_ext else []
+    effective_native = list(dict.fromkeys([*(str(x) for x in cfg_native if isinstance(cfg_native, list)), *cli_native]))
+
+    # 1. Static Source Soundness & Contract Hazard Scan
+    files_scanned, hazards = scan_source_hazards(project_dir, allowed_axioms_set)
+    axiom_hazards = [h for h in hazards if h.kind == "axiom"]
+    hole_hazards = [h for h in hazards if h.kind == "hole"]
+    pattern_hazards = [h for h in hazards if h.kind == "pattern"]
+    static_ok = len(hazards) == 0
+
+    # 2. Fresh Temporary ANTT_CACHE_DIR Fast-Kernel Check + 3. Minimal Slow-Kernel Audit
+    check_res: Optional[CheckSummary] = None
+    core_res: Optional[CoreSummary] = None
+    pub_symbols: List[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="antt-kit-audit-") as tmp_cache_str:
+        tmp_cache = Path(tmp_cache_str).resolve()
+        check_res = run_antt_check(
+            antt_bin=antt_bin,
+            project_dir=project_dir,
+            cache_dir=tmp_cache,
+            allow_axioms=allowed_axioms,
+            allow_native_ext=cli_native,
+            use_report_metadata=True,
+        )
+
+        fast_ok = (
+            check_res.returncode == 0
+            and check_res.not_admitted == 0
+            and check_res.rejected == 0
+            and check_res.holes == 0
+            and (
+                check_res.verdict == "accepted"
+                or (
+                    check_res.verdict == "accepted:with-axioms"
+                    and all(ax in allowed_axioms_set for ax in check_res.axioms)
+                )
+            )
+        )
+
+        core_ok = True
+        if not args.no_core and antt_core_bin:
+            if fast_ok:
+                pub_symbols = discover_pub_definitions(
+                    project_dir=project_dir,
+                    lib_name=lib_name,
+                    src_dir=src_dir,
+                    antt_bin=antt_bin,
+                    cache_dir=tmp_cache,
+                )
+                core_res = run_antt_core(
+                    antt_core_bin=antt_core_bin,
+                    cache_dir=tmp_cache,
+                    symbols=pub_symbols,
+                    allow_axioms=allowed_axioms,
+                    allow_native_ext=effective_native,
+                )
+                unexpected_core_axioms = [
+                    f"{sym} ({ax})"
+                    for sym, ax in core_res.symbol_axioms.items()
+                    if ax != "none" and not all(a.strip() in allowed_axioms_set for a in ax.split(","))
+                ]
+                core_ok = (
+                    core_res.passed
+                    and not unexpected_core_axioms
+                    and (not pub_symbols or core_res.shown_symbols == len(pub_symbols))
+                )
+            else:
+                core_ok = False
+
+    overall_ok = static_ok and fast_ok and core_ok
+
+    print("=" * 74)
+    print(f"AnTT Security & Soundness Audit : {lib_name}")
+    print(f"Project Path                    : {project_dir}")
+    print("=" * 74)
+
+    s_tag = "PASS" if static_ok else "FAIL"
+    print(
+        f"[{s_tag}] Source Hazard Scan      : {files_scanned} file(s) scanned "
+        f"({len(axiom_hazards)} axioms, {len(hole_hazards)} holes, {len(pattern_hazards)} pattern hazards)"
+    )
+    for h in hazards:
+        print(f"       -> [{h.kind.upper()}] {h.rel_path}:{h.line}:{h.col}: {h.message}")
+
+    f_tag = "PASS" if fast_ok else "FAIL"
+    print(
+        f"[{f_tag}] Fresh-Cache Fast Kernel : {check_res.modules} module(s), "
+        f"{check_res.admitted:,} admitted, {check_res.rejected} rejected, "
+        f"{check_res.holes} holes ({check_res.wall_seconds:.2f} s, verdict: {check_res.verdict})"
+    )
+    if not fast_ok and check_res.raw_output:
+        tail_lines = check_res.raw_output.splitlines()[-10:]
+        for tl in tail_lines:
+            print(f"       | {tl}")
+
+    if args.no_core:
+        print("[SKIP] Aeneas Slow Kernel      : skipped (--no-core)")
+    elif core_res is None:
+        print("[FAIL] Aeneas Slow Kernel      : skipped due to fast-kernel verification failure")
+    else:
+        c_tag = "PASS" if core_ok else "FAIL"
+        print(
+            f"[{c_tag}] Aeneas Slow Kernel      : {core_res.modules_checked} module(s), "
+            f"{core_res.items_checked:,} kernel item(s), "
+            f"{core_res.shown_symbols}/{len(pub_symbols)} pub symbol(s) verified via --show "
+            f"({core_res.wall_seconds:.2f} s)"
+        )
+        if not core_ok and core_res.raw_output:
+            for tl in core_res.raw_output.splitlines()[-10:]:
+                print(f"       | {tl}")
+
+    ax_summary = ", ".join(check_res.axioms) if check_res.axioms else "none"
+    nat_summary = ", ".join(check_res.native_extensions or effective_native) if (check_res.native_extensions or effective_native) else "none"
+    print(f"       Trust Footprint         : axioms: {ax_summary} | native extensions: {nat_summary}")
+    print("-" * 74)
+    print(f"OVERALL AUDIT VERDICT: {'PASS' if overall_ok else 'FAIL'}")
+    print("=" * 74)
+
+    return 0 if overall_ok else 1
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    project_dir = Path(args.project_dir).expanduser().resolve()
+    if not project_dir.is_dir():
+        print(f"[antt-kit bench] Error: project directory not found: {project_dir}", file=sys.stderr)
+        return 2
+
+    try:
+        proj_cfg = load_project_config(project_dir)
+    except (FileNotFoundError, json.JSONDecodeError) as exc:
+        print(f"[antt-kit bench] Error: {exc}", file=sys.stderr)
+        return 2
+
+    lib_name = str(proj_cfg.get("name", project_dir.name))
+    antt_bin = resolve_binary(args.antt_bin, "ANTT_BIN", DEFAULT_ANTT_BIN, "antt")
+    if not antt_bin:
+        print("[antt-kit bench] Error: could not locate 'antt' executable (set --antt-bin or ANTT_BIN).", file=sys.stderr)
+        return 2
+
+    antt_core_bin = None if args.no_core else resolve_binary(args.antt_core_bin, "ANTT_CORE_BIN", DEFAULT_ANTT_CORE_BIN, "antt-core")
+    warm_runs = max(1, args.warm_runs)
+
+    cfg_native = proj_cfg.get("native-extensions", [])
+    effective_native = [str(x) for x in cfg_native] if isinstance(cfg_native, list) else []
+
+    with tempfile.TemporaryDirectory(prefix="antt-kit-bench-") as tmp_cache_str:
+        tmp_cache = Path(tmp_cache_str).resolve()
+
+        cold = run_antt_check(antt_bin=antt_bin, project_dir=project_dir, cache_dir=tmp_cache)
+        if cold.returncode != 0 or cold.not_admitted > 0:
+            print(f"[antt-kit bench] Error: cold-cache verification failed for {project_dir}", file=sys.stderr)
+            if cold.raw_output:
+                print("\n".join(cold.raw_output.splitlines()[-12:]), file=sys.stderr)
+            return 1
+
+        warm_times: List[float] = []
+        last_warm = cold
+        for _ in range(warm_runs):
+            w = run_antt_check(antt_bin=antt_bin, project_dir=project_dir, cache_dir=tmp_cache)
+            if w.returncode != 0 or w.not_admitted > 0:
+                print(f"[antt-kit bench] Error: warm-cache verification failed for {project_dir}", file=sys.stderr)
+                return 1
+            warm_times.append(w.wall_seconds)
+            last_warm = w
+
+        core_res: Optional[CoreSummary] = None
+        if antt_core_bin:
+            core_res = run_antt_core(
+                antt_core_bin=antt_core_bin,
+                cache_dir=tmp_cache,
+                allow_native_ext=effective_native,
+            )
+
+    warm_avg = sum(warm_times) / len(warm_times)
+    speedup = (cold.wall_seconds / warm_avg) if warm_avg > 0 else 0.0
+    cpu_model = detect_cpu_model()
+    os_desc = f"{platform.system()} {platform.release()} ({platform.machine()})"
+
+    cold_verdict = f"PASS ({cold.rejected} rejected, {cold.holes} holes)"
+    warm_verdict = f"PASS ({last_warm.rejected} rejected, {last_warm.holes} holes)"
+    warm_label = "**Warm Cache (`antt check`)**" if warm_runs == 1 else f"**Warm Cache (`antt check`, avg of {warm_runs})**"
+
+    print(f"### AnTT Verification Benchmark: `{lib_name}`")
+    print()
+    print(f"- **Project:** `{project_dir}`")
+    print(f"- **Host:** {os_desc} — {cpu_model}")
+    print()
+    print("| Verification Stage | Scope Checked | Wall Time | Speedup | Verdict |")
+    print("|---|---|---|---|---|")
+    print(
+        f"| **Cold Cache (`antt check`)** | {cold.modules} modules, {cold.admitted:,} declarations | "
+        f"**{cold.wall_seconds:.3f} s** | 1.0x (baseline) | `{cold_verdict}` |"
+    )
+    print(
+        f"| {warm_label} | {last_warm.modules} modules, {last_warm.admitted:,} declarations | "
+        f"**{warm_avg:.3f} s** | **{speedup:.1f}x** | `{warm_verdict}` |"
+    )
+    if core_res is not None:
+        core_verdict = "PASS (passed)" if core_res.passed else f"FAIL (exit {core_res.returncode})"
+        print(
+            f"| **Slow Kernel (`antt-core --kernel proved`)** | {core_res.modules_checked} modules, "
+            f"{core_res.items_checked:,} kernel items | **{core_res.wall_seconds:.3f} s** | — | `{core_verdict}` |"
+        )
+
+    return 0 if (core_res is None or core_res.passed) else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="antt-kit",
+        description="Zero-dependency package scaffolder, threat-model auditor, and benchmark CLI for AnTT.",
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    # antt-kit init
+    p_init = sub.add_parser("init", help="Scaffold a ready-to-verify AnTT package")
+    p_init.add_argument("target_dir", help="Target directory for the new AnTT package")
+    p_init.add_argument("--name", help="Library name in antt-project.json (default: derived from target_dir)")
+    p_init.add_argument(
+        "--std-path",
+        help=f"Path to AnTT standard library mount (default: {DEFAULT_STD_PATH})",
+    )
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing antt-project.json if present")
+    p_init.set_defaults(func=cmd_init)
+
+    # antt-kit audit
+    p_audit = sub.add_parser(
+        "audit",
+        help="Verify package in an isolated fresh cache, re-check pub definitions with antt-core, and scan for soundness hazards",
+    )
+    p_audit.add_argument("project_dir", help="Path to the AnTT project directory")
+    p_audit.add_argument("--no-core", action="store_true", help="Skip secondary verification with antt-core")
+    p_audit.add_argument("--allow-axioms", help="Comma-separated list of explicitly permitted axiom names")
+    p_audit.add_argument("--allow-native-ext", help="Comma-separated list of explicitly permitted native extensions")
+    p_audit.add_argument("--antt-bin", help="Override path to the 'antt' executable")
+    p_audit.add_argument("--antt-core-bin", help="Override path to the 'antt-core' executable")
+    p_audit.set_defaults(func=cmd_audit)
+
+    # antt-kit bench
+    p_bench = sub.add_parser("bench", help="Measure cold-cache vs warm-cache verification speed and emit Markdown")
+    p_bench.add_argument("project_dir", help="Path to the AnTT project directory")
+    p_bench.add_argument("--warm-runs", type=int, default=1, help="Number of warm-cache runs to average (default: 1)")
+    p_bench.add_argument("--no-core", action="store_true", help="Omit antt-core slow-kernel row from benchmark table")
+    p_bench.add_argument("--antt-bin", help="Override path to the 'antt' executable")
+    p_bench.add_argument("--antt-core-bin", help="Override path to the 'antt-core' executable")
+    p_bench.set_defaults(func=cmd_bench)
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
