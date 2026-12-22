@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Author: Abdulaziz Akraa (abdulaziz-1akraa)
-"""antt-kit: Zero-dependency package scaffolder, threat-model auditor, and benchmark CLI for AnTT."""
+"""antt-kit: Zero-dependency package scaffolder, dual-kernel auditor, contract-gap linter, spec slicer, and benchmark CLI for AnTT & Rattle."""
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import os
 import platform
@@ -19,9 +20,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+VERSION = "0.2.0"
+
 SCRIPT_PATH = Path(__file__).resolve()
 REPO_ROOT = SCRIPT_PATH.parents[2]
-DEFAULT_STD_PATH = REPO_ROOT / "antt" / "lib"
 DEFAULT_ANTT_BIN = REPO_ROOT / "antt" / "target" / "release" / "antt"
 DEFAULT_ANTT_CORE_BIN = REPO_ROOT / "antt" / "target" / "release" / "antt-core"
 
@@ -76,6 +78,25 @@ ANTT_KEYWORDS: Set[str] = {
     "with",
 }
 
+CONTRACT_RULES: Tuple[Tuple[str, str], ...] = (
+    (
+        "unconfined-no-limit",
+        "`#[unconfined]` `pub fn` missing `limited_to` effect bound in `spec { ... }`",
+    ),
+    (
+        "one-sided-branch",
+        "`Result`/`Option` `pub fn` constraining `Ok`/`Some` without `Err`/`None` or `elim result`",
+    ),
+    (
+        "unconstrained-result",
+        "Non-unit `pub fn` with contract clauses that never constrain `result`",
+    ),
+    (
+        "trivial-clause",
+        "Vacuous `ensures { true }` / `ensures { ⊤ }` or unsatisfiable `requires { ⊥ }` / `requires { false }`",
+    ),
+)
+
 
 @dataclass(frozen=True)
 class Hazard:
@@ -84,6 +105,27 @@ class Hazard:
     line: int
     col: int
     message: str
+
+
+@dataclass(frozen=True)
+class ContractFinding:
+    rule: str
+    rel_path: str
+    line: int
+    col: int
+    symbol: str
+    message: str
+
+
+@dataclass
+class ContractLintReport:
+    target_display: str
+    files_scanned: int
+    rt_files: int
+    antt_files: int
+    pub_fns_scanned: int
+    counts_by_rule: Dict[str, int]
+    findings: List[ContractFinding]
 
 
 @dataclass
@@ -116,6 +158,33 @@ class CoreSummary:
     raw_output: str
 
 
+def discover_std_lib_dir() -> Optional[Path]:
+    """Auto-detect `antt/lib` from ANTT_STD_PATH, script ancestors, or working directory ancestors."""
+    env_val = os.environ.get("ANTT_STD_PATH")
+    if env_val:
+        p = Path(env_val).expanduser().resolve()
+        if p.is_dir():
+            return p
+    for base in (SCRIPT_PATH, Path.cwd().resolve()):
+        candidates = [base, *base.parents] if base.is_dir() else list(base.parents)
+        for anc in candidates:
+            cand = anc / "antt" / "lib"
+            if cand.is_dir():
+                return cand.resolve()
+    return None
+
+
+def resolve_default_std_mount(target_dir: Path) -> str:
+    """Compute a portable relative `antt/lib` mount path for `target_dir` with fallback."""
+    std_dir = discover_std_lib_dir()
+    if std_dir is not None:
+        try:
+            return Path(os.path.relpath(std_dir, target_dir)).as_posix()
+        except ValueError:
+            return std_dir.as_posix()
+    return "../antt/lib"
+
+
 def resolve_binary(cli_override: Optional[str], env_var: str, default_path: Path, exe_name: str) -> Optional[str]:
     if cli_override:
         p = Path(cli_override).expanduser().resolve()
@@ -140,7 +209,7 @@ def sanitize_lib_name(raw: str) -> str:
 
 
 def strip_comments_and_strings(text: str) -> str:
-    """Replace comments (-- ..., {- ... -}) and string literal contents with spaces, preserving line/col offsets."""
+    """Replace AnTT comments (-- ..., {- ... -}) and string literal contents with spaces, preserving line/col offsets."""
     out: List[str] = []
     n = len(text)
     i = 0
@@ -209,6 +278,131 @@ def strip_comments_and_strings(text: str) -> str:
     return "".join(out)
 
 
+def strip_rt_comments_and_strings(text: str) -> str:
+    """Replace Rattle/Rust comments (//, /* */), AnTT clause line comments (--), strings, raw strings, and char literals with spaces, preserving 1:1 byte/char offsets."""
+    out: List[str] = []
+    n = len(text)
+    i = 0
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        # Rust/Rattle line comment: // ...
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+
+        # Nested Rust/Rattle block comment: /* ... */
+        if ch == "/" and nxt == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                else:
+                    out.append(" ")
+                    i += 1
+            continue
+
+        # Raw strings r"...", r#"..."#, br#"..."# and byte strings b"..."
+        if ch in ("r", "b"):
+            m_raw = re.match(r'b?r(#*)"', text[i:])
+            if m_raw:
+                hashes = m_raw.group(1)
+                plen = len(m_raw.group(0))
+                out.append(" " * (plen - 1) + '"')
+                i += plen
+                end_seq = '"' + hashes
+                while i < n:
+                    if text.startswith(end_seq, i):
+                        out.append('"' + " " * len(hashes))
+                        i += len(end_seq)
+                        break
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+                continue
+            if ch == "b" and nxt == '"':
+                out.append(' "')
+                i += 2
+                while i < n:
+                    if text[i] == "\\" and i + 1 < n:
+                        out.append(" ")
+                        out.append("\n" if text[i + 1] == "\n" else " ")
+                        i += 2
+                    elif text[i] == '"':
+                        out.append('"')
+                        i += 1
+                        break
+                    elif text[i] == "\n":
+                        out.append("\n")
+                        i += 1
+                    else:
+                        out.append(" ")
+                        i += 1
+                continue
+
+        # Standard string literal: "..."
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if text[i + 1] == "\n" else " ")
+                    i += 2
+                elif text[i] == '"':
+                    out.append('"')
+                    i += 1
+                    break
+                elif text[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                else:
+                    out.append(" ")
+                    i += 1
+            continue
+
+        # Character / byte-character literal (carefully distinguished from lifetimes 'a, 'static, '_)
+        if ch in ("'", "b"):
+            m_char = re.match(r"b?'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'", text[i:])
+            if m_char:
+                clen = len(m_char.group(0))
+                out.append("'" + " " * (clen - 2) + "'")
+                i += clen
+                continue
+
+        # AnTT line comment inside contract clauses: -- ...
+        if ch == "-" and nxt == "-":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
+def strip_for_path(path: Path, text: str) -> str:
+    if path.suffix == ".rt":
+        return strip_rt_comments_and_strings(text)
+    return strip_comments_and_strings(text)
+
+
 def offset_to_line_col(text: str, offset: int) -> Tuple[int, int]:
     line = text.count("\n", 0, offset) + 1
     last_nl = text.rfind("\n", 0, offset)
@@ -224,6 +418,40 @@ def iter_source_files(project_dir: Path) -> List[Path]:
             if fname.endswith(".antt") or fname.endswith(".rt"):
                 files.append(Path(root) / fname)
     return files
+
+
+def collect_target_files(target: Path) -> Tuple[Path, List[Path]]:
+    if target.is_file():
+        files = [target] if target.suffix in {".rt", ".antt"} else []
+        return target.parent, files
+    return target, iter_source_files(target)
+
+
+def format_display_path(raw_arg: str, resolved: Path) -> str:
+    cleaned = raw_arg.strip()
+    if cleaned and not Path(cleaned).is_absolute():
+        return Path(cleaned).as_posix()
+    try:
+        return resolved.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return resolved.as_posix()
+
+
+def match_delim(text: str, pos: int, open_ch: str, close_ch: str) -> int:
+    """Given `text[pos] == open_ch` on comment/string-stripped text, return index right after matching `close_ch`."""
+    depth = 1
+    i = pos + 1
+    n = len(text)
+    while i < n and depth > 0:
+        if text[i] == open_ch:
+            depth += 1
+        elif text[i] == close_ch:
+            if close_ch == ">" and i > 0 and text[i - 1] == "-":
+                i += 1
+                continue
+            depth -= 1
+        i += 1
+    return i
 
 
 def collect_declared_constructors(antt_files: Sequence[Path], stripped_map: Dict[Path, str]) -> Set[str]:
@@ -353,7 +581,7 @@ def scan_source_hazards(project_dir: Path, allowed_axioms: Set[str]) -> Tuple[in
     antt_files = [p for p in src_files if p.suffix == ".antt"]
     stripped_map: Dict[Path, str] = {}
     for p in src_files:
-        stripped_map[p] = strip_comments_and_strings(p.read_text(encoding="utf-8"))
+        stripped_map[p] = strip_for_path(p, p.read_text(encoding="utf-8"))
 
     declared_ctors = collect_declared_constructors(antt_files, stripped_map)
     hazards: List[Hazard] = []
@@ -388,7 +616,7 @@ def scan_source_hazards(project_dir: Path, allowed_axioms: Set[str]) -> Tuple[in
     let_pat_re = re.compile(r"\blet\s+(?P<pat>[^=:;]+?)\s*(?<![=!<>:])=(?![=>])")
 
     for path in src_files:
-        rel_path = str(path.relative_to(project_dir))
+        rel_path = path.relative_to(project_dir).as_posix()
         stripped = stripped_map[path]
 
         if path.suffix == ".antt":
@@ -485,6 +713,1170 @@ def scan_source_hazards(project_dir: Path, allowed_axioms: Set[str]) -> Tuple[in
                         )
 
     return len(src_files), hazards
+
+
+# ============================================================================
+# Static Contract-Gap Linter (`antt-kit contract-lint`)
+# ============================================================================
+
+
+def unwrap_outer_parens(expr: str) -> str:
+    cur = expr.strip()
+    while len(cur) >= 2 and cur[0] == "(" and cur[-1] == ")":
+        if match_delim(cur, 0, "(", ")") == len(cur):
+            cur = cur[1:-1].strip()
+        else:
+            break
+    return cur
+
+
+def split_top_level_conjuncts(expr: str) -> List[str]:
+    parts: List[str] = []
+    opens = set("({[⦃")
+    closes = set(")}]⦄")
+    depth = 0
+    last = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        c = expr[i]
+        if c in opens:
+            depth += 1
+        elif c in closes:
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if c in ("×", "∧"):
+                parts.append(expr[last:i])
+                last = i + 1
+            elif c == "&" and i + 1 < n and expr[i + 1] == "&":
+                parts.append(expr[last:i])
+                i += 1
+                last = i + 1
+        i += 1
+    parts.append(expr[last:])
+    return parts
+
+
+def check_trivial_clause_body(kw: str, body: str) -> Optional[str]:
+    unwrapped = unwrap_outer_parens(body)
+    if not unwrapped:
+        return None
+    if kw == "ensures":
+        if unwrapped in {"true", "⊤"}:
+            return f"`ensures` clause holds trivially (`{unwrapped}`)"
+    elif kw == "requires":
+        if unwrapped in {"false", "⊥"}:
+            return f"`requires` clause is unsatisfiable (`{unwrapped}`), making postconditions vacuous"
+        for conj in split_top_level_conjuncts(unwrapped):
+            c = unwrap_outer_parens(conj)
+            if c in {"false", "⊥"}:
+                return f"`requires` clause contains top-level `{c}`, making postconditions vacuous"
+    return None
+
+
+def collect_preceding_attributes(stripped: str, item_pos: int) -> List[str]:
+    """Walk backwards from `item_pos` over whitespace and balanced `#[...]` attributes."""
+    attrs: List[str] = []
+    j = item_pos - 1
+    while j >= 0:
+        while j >= 0 and stripped[j].isspace():
+            j -= 1
+        if j < 2 or stripped[j] != "]":
+            break
+        depth = 1
+        k = j - 1
+        while k >= 0 and depth > 0:
+            if stripped[k] == "]":
+                depth += 1
+            elif stripped[k] == "[":
+                depth -= 1
+            k -= 1
+        open_bracket = k + 1
+        if depth != 0 or open_bracket < 1 or stripped[open_bracket - 1] != "#":
+            break
+        attrs.append(stripped[open_bracket - 1 : j + 1])
+        j = open_bracket - 2
+    attrs.reverse()
+    return attrs
+
+
+def top_level_return_ctor(ret_type: str) -> str:
+    s = ret_type.strip()
+    if not s or s.startswith(("(", "[", "&", "*")):
+        return ""
+    head = re.split(r"[<\s]", s, maxsplit=1)[0]
+    return head.split("::")[-1]
+
+
+def parse_rt_fn_tail(
+    stripped: str,
+    after_fn_name: int,
+) -> Optional[Tuple[str, List[Tuple[str, str, str, int]], int]]:
+    """Parse `<...> (...) [-> Ret] [where ...] [logic l] [clauses...]` up to `{` or `;`."""
+    n = len(stripped)
+    idx = after_fn_name
+    while idx < n and stripped[idx].isspace():
+        idx += 1
+    if idx < n and stripped[idx] == "<":
+        idx = match_delim(stripped, idx, "<", ">")
+    while idx < n and stripped[idx].isspace():
+        idx += 1
+    if idx >= n or stripped[idx] != "(":
+        return None
+    idx = match_delim(stripped, idx, "(", ")")
+
+    while idx < n and stripped[idx].isspace():
+        idx += 1
+
+    ret_type = "()"
+    if stripped.startswith("->", idx):
+        idx += 2
+        rt_start = idx
+        ad = pd = bd = 0
+        while idx < n:
+            c = stripped[idx]
+            if c == "<":
+                ad += 1
+            elif c == ">" and stripped[idx - 1] != "-":
+                ad = max(0, ad - 1)
+            elif c == "(":
+                pd += 1
+            elif c == ")":
+                pd = max(0, pd - 1)
+            elif c == "[":
+                bd += 1
+            elif c == "]":
+                bd = max(0, bd - 1)
+            elif ad == 0 and pd == 0 and bd == 0:
+                if c in "{;":
+                    break
+                if re.match(
+                    r"\b(where|logic|requires|ensures|always|panics_only_if|total_if|canceled|spec|ghost)\b",
+                    stripped[idx:],
+                ):
+                    break
+            idx += 1
+        ret_type = " ".join(stripped[rt_start:idx].split()) or "()"
+
+    clauses: List[Tuple[str, str, str, int]] = []
+    while idx < n:
+        while idx < n and stripped[idx].isspace():
+            idx += 1
+        if idx >= n or stripped[idx] in "{;":
+            break
+        m_logic = re.match(r"\blogic\s+[A-Za-z_][A-Za-z0-9_]*", stripped[idx:])
+        if m_logic:
+            idx += m_logic.end()
+            continue
+        m_where = re.match(r"\bwhere\b", stripped[idx:])
+        if m_where:
+            idx += m_where.end()
+            ad = pd = bd = 0
+            while idx < n:
+                c = stripped[idx]
+                if c == "<":
+                    ad += 1
+                elif c == ">" and stripped[idx - 1] != "-":
+                    ad = max(0, ad - 1)
+                elif c == "(":
+                    pd += 1
+                elif c == ")":
+                    pd = max(0, pd - 1)
+                elif c == "[":
+                    bd += 1
+                elif c == "]":
+                    bd = max(0, bd - 1)
+                elif ad == 0 and pd == 0 and bd == 0:
+                    if c in "{;":
+                        break
+                    if re.match(
+                        r"\b(logic|requires|ensures|always|panics_only_if|total_if|canceled|spec|ghost)\b",
+                        stripped[idx:],
+                    ):
+                        break
+                idx += 1
+            continue
+
+        m_clause = re.match(
+            r"\b(?P<kw>requires|ensures|always|panics_only_if|total_if|canceled|spec|ghost)(?P<star>\*?)"
+            r"(?:\s+(?P<label>[A-Za-z_][A-Za-z0-9_-]*))?\s*(?::\s*\{|\{)",
+            stripped[idx:],
+        )
+        if m_clause:
+            c_offset = idx
+            b_open = idx + m_clause.end() - 1
+            b_close = match_delim(stripped, b_open, "{", "}")
+            c_body = stripped[b_open + 1 : b_close - 1]
+            clauses.append((m_clause.group("kw"), m_clause.group("label") or "", c_body, c_offset))
+            idx = b_close
+            continue
+
+        idx += 1
+
+    if idx < n and stripped[idx] == "{":
+        end_idx = match_delim(stripped, idx, "{", "}")
+    elif idx < n and stripped[idx] == ";":
+        end_idx = idx + 1
+    else:
+        end_idx = idx
+
+    return ret_type, clauses, end_idx
+
+
+def scan_trivial_clauses_in_text(stripped: str, rel_path: str, findings: List[ContractFinding]) -> None:
+    clause_re = re.compile(
+        r"\b(?P<kw>ensures|requires)\*?(?:\s+(?P<label>[A-Za-z_][A-Za-z0-9_-]*))?\s*\{"
+    )
+    idx = 0
+    n = len(stripped)
+    while idx < n:
+        m = clause_re.search(stripped, idx)
+        if not m:
+            break
+        kw = m.group("kw")
+        label = m.group("label") or ""
+        b_open = m.end() - 1
+        b_close = match_delim(stripped, b_open, "{", "}")
+        body = stripped[b_open + 1 : b_close - 1]
+        reason = check_trivial_clause_body(kw, body)
+        if reason:
+            line, col = offset_to_line_col(stripped, m.start())
+            sym = f"{kw} {label}".strip()
+            findings.append(
+                ContractFinding(
+                    rule="trivial-clause",
+                    rel_path=rel_path,
+                    line=line,
+                    col=col,
+                    symbol=sym,
+                    message=reason,
+                )
+            )
+        idx = b_close
+
+
+def compute_macro_ranges(stripped: str) -> List[Tuple[int, int]]:
+    ranges: List[Tuple[int, int]] = []
+    macro_re = re.compile(r"\bmacro_rules!\s*[A-Za-z_][A-Za-z0-9_]*\s*")
+    idx = 0
+    n = len(stripped)
+    close_map = {"{": "}", "(": ")", "[": "]"}
+    while idx < n:
+        m = macro_re.search(stripped, idx)
+        if not m:
+            break
+        p = m.end()
+        if p < n and stripped[p] in close_map:
+            end_p = match_delim(stripped, p, stripped[p], close_map[stripped[p]])
+            ranges.append((m.start(), end_p))
+            idx = end_p
+        else:
+            idx = p + 1
+    return ranges
+
+
+def in_ranges(pos: int, ranges: Sequence[Tuple[int, int]]) -> bool:
+    for lo, hi in ranges:
+        if lo <= pos < hi:
+            return True
+    return False
+
+
+def lint_rt_file(stripped: str, rel_path: str, findings: List[ContractFinding]) -> int:
+    scan_trivial_clauses_in_text(stripped, rel_path, findings)
+    macro_ranges = compute_macro_ranges(stripped)
+
+    pub_fn_re = re.compile(
+        r"\bpub\s+(?:(?:const|async|unsafe|safe|final)\s+|extern\s+(?:\"[^\"]*\"\s+)?)*"
+        r"fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
+    )
+
+    pub_fns = 0
+    for m in pub_fn_re.finditer(stripped):
+        if in_ranges(m.start(), macro_ranges):
+            continue
+        name = m.group("name")
+        parsed = parse_rt_fn_tail(stripped, m.end())
+        if parsed is None:
+            continue
+        pub_fns += 1
+        ret_type, clauses, _ = parsed
+        line, col = offset_to_line_col(stripped, m.start())
+
+        attrs = collect_preceding_attributes(stripped, m.start())
+        is_unconfined = any(re.search(r"\bunconfined\b", a) for a in attrs)
+
+        # 1. unconfined-no-limit
+        if is_unconfined:
+            has_limited_to = any(
+                re.search(r"\blimited_to\b", c_body) for (kw, _lbl, c_body, _off) in clauses if kw == "spec"
+            )
+            if not has_limited_to:
+                findings.append(
+                    ContractFinding(
+                        rule="unconfined-no-limit",
+                        rel_path=rel_path,
+                        line=line,
+                        col=col,
+                        symbol=name,
+                        message=(
+                            f"`pub fn {name}` is `#[unconfined]` without a `limited_to` effect bound "
+                            f"in a `spec {{ ... }}` block"
+                        ),
+                    )
+                )
+
+        # 2. one-sided-branch
+        ctor = top_level_return_ctor(ret_type)
+        if ctor in ("Result", "Option"):
+            pos_ctor = "Ok" if ctor == "Result" else "Some"
+            neg_ctor = "Err" if ctor == "Result" else "None"
+
+            ens_primary = "\n".join(b for (kw, lbl, b, _off) in clauses if kw == "ensures" and lbl != "io")
+            ens_io = "\n".join(b for (kw, lbl, b, _off) in clauses if kw == "ensures" and lbl == "io")
+            io_covers_neg = bool(
+                ens_io
+                and (
+                    re.search(rf"\b{neg_ctor}\b", ens_io)
+                    or re.search(r"\belim\s+\(*\s*result\b", ens_io)
+                )
+            )
+
+            for regime, ens_text in (("primary", ens_primary), ("io", ens_io)):
+                if not ens_text:
+                    continue
+                has_pos = bool(re.search(rf"\b{pos_ctor}(?:\s|\()", ens_text))
+                has_neg = bool(re.search(rf"\b{neg_ctor}\b", ens_text))
+                has_elim = bool(re.search(r"\belim\s+\(*\s*result\b", ens_text))
+                if has_pos and not has_neg and not has_elim:
+                    if regime == "primary" and io_covers_neg:
+                        detail = (
+                            f"`pub fn {name}` (`-> {ret_type}`) constrains `{pos_ctor}` in default `ensures` "
+                            f"without constraining `{neg_ctor}` (only opt-in `ensures io` mentions `{neg_ctor}`)"
+                        )
+                    elif regime == "io":
+                        detail = (
+                            f"`pub fn {name}` (`-> {ret_type}`) constrains `{pos_ctor}` in `ensures io` "
+                            f"without constraining `{neg_ctor}` or `elim result`"
+                        )
+                    else:
+                        detail = (
+                            f"`pub fn {name}` (`-> {ret_type}`) constrains `{pos_ctor}` in `ensures` "
+                            f"without constraining `{neg_ctor}` or `elim result`"
+                        )
+                    findings.append(
+                        ContractFinding(
+                            rule="one-sided-branch",
+                            rel_path=rel_path,
+                            line=line,
+                            col=col,
+                            symbol=name,
+                            message=detail,
+                        )
+                    )
+
+        # 3. unconstrained-result
+        if ret_type not in {"()", "!"}:
+            contract_clauses = [
+                kw for (kw, _lbl, _b, _off) in clauses if kw in {"requires", "always", "panics_only_if", "ensures"}
+            ]
+            if contract_clauses:
+                post_text = "\n".join(b for (kw, _lbl, b, _off) in clauses if kw in {"ensures", "spec"})
+                if not re.search(r"\bresult\b", post_text):
+                    present = ", ".join(dict.fromkeys(contract_clauses))
+                    findings.append(
+                        ContractFinding(
+                            rule="unconstrained-result",
+                            rel_path=rel_path,
+                            line=line,
+                            col=col,
+                            symbol=name,
+                            message=(
+                                f"`pub fn {name}` (`-> {ret_type}`) declares `{present}` "
+                                f"without constraining `result` in `ensures` or `spec`"
+                            ),
+                        )
+                    )
+
+    return pub_fns
+
+
+def run_contract_lint(target: Path, target_display: str) -> ContractLintReport:
+    base_dir, files = collect_target_files(target)
+    findings: List[ContractFinding] = []
+    rt_count = 0
+    antt_count = 0
+    pub_fns_total = 0
+
+    for path in files:
+        rel_path = path.relative_to(base_dir).as_posix()
+        raw = path.read_text(encoding="utf-8")
+        if path.suffix == ".rt":
+            rt_count += 1
+            stripped = strip_rt_comments_and_strings(raw)
+            pub_fns_total += lint_rt_file(stripped, rel_path, findings)
+        elif path.suffix == ".antt":
+            antt_count += 1
+            stripped = strip_comments_and_strings(raw)
+            scan_trivial_clauses_in_text(stripped, rel_path, findings)
+
+    findings.sort(key=lambda f: (f.rel_path, f.line, f.col, f.rule))
+    counts: Dict[str, int] = {r: 0 for r, _ in CONTRACT_RULES}
+    for f in findings:
+        counts[f.rule] = counts.get(f.rule, 0) + 1
+
+    return ContractLintReport(
+        target_display=target_display,
+        files_scanned=len(files),
+        rt_files=rt_count,
+        antt_files=antt_count,
+        pub_fns_scanned=pub_fns_total,
+        counts_by_rule=counts,
+        findings=findings,
+    )
+
+
+def cmd_contract_lint(args: argparse.Namespace) -> int:
+    target = Path(os.path.abspath(os.path.expanduser(args.path)))
+    if not target.exists():
+        print(f"[antt-kit contract-lint] Error: path not found: {args.path}", file=sys.stderr)
+        return 2
+    if args.markdown and args.json:
+        print("[antt-kit contract-lint] Error: pass either --markdown or --json, not both.", file=sys.stderr)
+        return 2
+    if args.max_findings is not None and args.max_findings < 0:
+        print("[antt-kit contract-lint] Error: --max-findings must be >= 0.", file=sys.stderr)
+        return 2
+
+    display_target = format_display_path(args.path, target)
+    report = run_contract_lint(target, display_target)
+    total = len(report.findings)
+    shown = report.findings if args.max_findings is None else report.findings[: args.max_findings]
+    truncated = len(shown) < total
+
+    if args.json:
+        payload = {
+            "tool": "antt-kit",
+            "version": VERSION,
+            "target": report.target_display,
+            "files_scanned": report.files_scanned,
+            "rt_files": report.rt_files,
+            "antt_files": report.antt_files,
+            "pub_fns_scanned": report.pub_fns_scanned,
+            "total_findings": total,
+            "displayed_findings": len(shown),
+            "truncated": truncated,
+            "summary": report.counts_by_rule,
+            "findings": [
+                {
+                    "rule": f.rule,
+                    "file": f.rel_path,
+                    "line": f.line,
+                    "col": f.col,
+                    "symbol": f.symbol,
+                    "message": f.message,
+                }
+                for f in shown
+            ],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    elif args.markdown:
+        print("### Rattle / AnTT Static Contract-Gap Lint Report")
+        print()
+        print(f"- **Target:** `{report.target_display}`")
+        print(
+            f"- **Scope Scanned:** {report.files_scanned} file(s) "
+            f"({report.rt_files} `.rt`, {report.antt_files} `.antt`), "
+            f"{report.pub_fns_scanned:,} `pub fn` signature(s)"
+        )
+        print(f"- **Total Findings:** **{total}**")
+        print()
+        print("#### Summary by Category")
+        print()
+        print("| Rule | Findings | Pattern Checked |")
+        print("|---|---:|---|")
+        for rule_id, desc in CONTRACT_RULES:
+            print(f"| `{rule_id}` | **{report.counts_by_rule.get(rule_id, 0)}** | {desc} |")
+        print()
+        if shown:
+            print("#### Findings")
+            print()
+            if truncated:
+                print(f"> Showing first **{len(shown)}** of **{total}** findings (`--max-findings {args.max_findings}`).")
+                print()
+            print("| Rule | Location | Symbol | Detail |")
+            print("|---|---|---|---|")
+            for f in shown:
+                msg = f.message.replace("|", "\\|")
+                print(f"| `{f.rule}` | `{f.rel_path}:{f.line}` | `{f.symbol}` | {msg} |")
+        elif total == 0:
+            print("_No contract under-specification findings detected._")
+    else:
+        print("=" * 74)
+        print("Rattle / AnTT Static Contract-Gap Lint")
+        print(f"Target Path      : {report.target_display}")
+        print(
+            f"Scope Scanned    : {report.files_scanned} file(s) "
+            f"({report.rt_files} .rt, {report.antt_files} .antt), "
+            f"{report.pub_fns_scanned:,} pub fn(s)"
+        )
+        print(f"Total Findings   : {total}")
+        print("-" * 74)
+        for rule_id, _desc in CONTRACT_RULES:
+            print(f"  {rule_id:<22}: {report.counts_by_rule.get(rule_id, 0)}")
+        print("-" * 74)
+        if shown:
+            for f in shown:
+                print(f"[{f.rule}] {f.rel_path}:{f.line}:{f.col}: {f.message}")
+            if truncated:
+                print(
+                    f"... truncated to {len(shown)} of {total} findings "
+                    f"(omit --max-findings to display all)"
+                )
+        elif total == 0:
+            print("No contract under-specification findings detected.")
+        print("=" * 74)
+
+    if args.strict and total > 0:
+        return 1
+    return 0
+
+
+# ============================================================================
+# Implementation-Blind Specification Slicer (`antt-kit spec-slice`)
+# ============================================================================
+
+
+def find_preceding_doc_comments(raw: str, line_starts: List[int], attr_or_item_offset: int, min_offset: int) -> int:
+    """Walk backwards from the line containing `attr_or_item_offset` to include contiguous `///` doc comments."""
+    line_idx = bisect.bisect_right(line_starts, attr_or_item_offset) - 1
+    if line_idx < 0:
+        return attr_or_item_offset
+    if raw[line_starts[line_idx] : attr_or_item_offset].strip():
+        return attr_or_item_offset
+    start_line = line_idx
+    j = line_idx - 1
+    while j >= 0 and line_starts[j] >= min_offset:
+        end_j = line_starts[j + 1] if j + 1 < len(line_starts) else len(raw)
+        ln = raw[line_starts[j] : end_j].strip()
+        if ln.startswith("///"):
+            start_line = j
+            j -= 1
+        else:
+            break
+    return line_starts[start_line]
+
+
+def scan_rt_fn_for_slice(stripped: str, after_fn_name: int) -> Tuple[int, Optional[int], int, bool]:
+    """Return `(sig_and_clauses_end, body_open_or_None, item_end, has_clauses)`."""
+    n = len(stripped)
+    idx = after_fn_name
+    while idx < n and stripped[idx].isspace():
+        idx += 1
+    if idx < n and stripped[idx] == "<":
+        idx = match_delim(stripped, idx, "<", ">")
+    while idx < n and stripped[idx].isspace():
+        idx += 1
+    if idx < n and stripped[idx] == "(":
+        idx = match_delim(stripped, idx, "(", ")")
+
+    while idx < n and stripped[idx].isspace():
+        idx += 1
+    if stripped.startswith("->", idx):
+        idx += 2
+        ad = pd = bd = 0
+        while idx < n:
+            c = stripped[idx]
+            if c == "<":
+                ad += 1
+            elif c == ">" and stripped[idx - 1] != "-":
+                ad = max(0, ad - 1)
+            elif c == "(":
+                pd += 1
+            elif c == ")":
+                pd = max(0, pd - 1)
+            elif c == "[":
+                bd += 1
+            elif c == "]":
+                bd = max(0, bd - 1)
+            elif ad == 0 and pd == 0 and bd == 0:
+                if c in "{;":
+                    break
+                if re.match(
+                    r"\b(where|logic|requires|ensures|always|panics_only_if|total_if|canceled|spec|ghost)\b",
+                    stripped[idx:],
+                ):
+                    break
+            idx += 1
+
+    has_clauses = False
+    while idx < n:
+        while idx < n and stripped[idx].isspace():
+            idx += 1
+        if idx >= n or stripped[idx] in "{;":
+            break
+        m_logic = re.match(r"\blogic\s+[A-Za-z_][A-Za-z0-9_]*", stripped[idx:])
+        if m_logic:
+            idx += m_logic.end()
+            continue
+        m_w = re.match(r"\bwhere\b", stripped[idx:])
+        if m_w:
+            idx += m_w.end()
+            ad = pd = bd = 0
+            while idx < n:
+                c = stripped[idx]
+                if c == "<":
+                    ad += 1
+                elif c == ">" and stripped[idx - 1] != "-":
+                    ad = max(0, ad - 1)
+                elif c == "(":
+                    pd += 1
+                elif c == ")":
+                    pd = max(0, pd - 1)
+                elif c == "[":
+                    bd += 1
+                elif c == "]":
+                    bd = max(0, bd - 1)
+                elif ad == 0 and pd == 0 and bd == 0:
+                    if c in "{;":
+                        break
+                    if re.match(
+                        r"\b(logic|requires|ensures|always|panics_only_if|total_if|canceled|spec|ghost)\b",
+                        stripped[idx:],
+                    ):
+                        break
+                idx += 1
+            continue
+        m_c = re.match(
+            r"\b(?P<kw>requires|ensures|always|panics_only_if|total_if|canceled|spec|ghost)(?P<star>\*?)"
+            r"(?:\s+(?P<label>[A-Za-z_][A-Za-z0-9_-]*))?\s*(?::\s*\{|\{)",
+            stripped[idx:],
+        )
+        if m_c:
+            has_clauses = True
+            b_open = idx + m_c.end() - 1
+            idx = match_delim(stripped, b_open, "{", "}")
+            continue
+        idx += 1
+
+    sig_end = idx
+    while idx < n and stripped[idx].isspace():
+        idx += 1
+    if idx < n and stripped[idx] == "{":
+        body_end = match_delim(stripped, idx, "{", "}")
+        return sig_end, idx, body_end, has_clauses
+    if idx < n and stripped[idx] == ";":
+        return sig_end, None, idx + 1, has_clauses
+    return sig_end, None, idx, has_clauses
+
+
+def slice_rt_region(
+    raw: str,
+    s: str,
+    line_starts: List[int],
+    start: int,
+    end: int,
+    in_trait_or_extern: bool = False,
+    in_impl: bool = False,
+) -> Tuple[List[str], int, int]:
+    items: List[str] = []
+    fn_count = 0
+    type_count = 0
+    i = start
+
+    while i < end:
+        while i < end and s[i].isspace():
+            i += 1
+        if i >= end:
+            break
+
+        first_token_pos = i
+        scan = i
+        has_unconfined = False
+        while scan < end:
+            while scan < end and s[scan].isspace():
+                scan += 1
+            if s.startswith("#[", scan):
+                attr_end = match_delim(s, scan + 1, "[", "]")
+                if re.search(r"\bunconfined\b", s[scan:attr_end]):
+                    has_unconfined = True
+                scan = attr_end
+            elif s.startswith("#![", scan):
+                scan = match_delim(s, scan + 2, "[", "]")
+                first_token_pos = scan
+            else:
+                break
+        if scan >= end:
+            break
+
+        # Skip macro_rules! definitions
+        m_macro = re.match(r"\bmacro_rules!\s*[A-Za-z_][A-Za-z0-9_]*\s*", s[scan:end])
+        if m_macro:
+            p = scan + m_macro.end()
+            close_map = {"{": "}", "(": ")", "[": "]"}
+            if p < end and s[p] in close_map:
+                i = match_delim(s, p, s[p], close_map[s[p]])
+                if i < end and s[i] == ";":
+                    i += 1
+                continue
+
+        # Ghost imports / ghost specification fields: ghost { ... }; or ghost name: { ... } [= { ... }];
+        m_ghost = re.match(r"\bghost\b", s[scan:end])
+        if m_ghost:
+            p = scan + m_ghost.end()
+            while p < end and s[p] not in "{;":
+                p += 1
+            if p < end and s[p] == "{":
+                p = match_delim(s, p, "{", "}")
+                while p < end and s[p].isspace():
+                    p += 1
+                if p < end and s[p] == "=":
+                    p += 1
+                    while p < end and s[p].isspace():
+                        p += 1
+                    if p < end and s[p] == "{":
+                        p = match_delim(s, p, "{", "}")
+                while p < end and s[p].isspace():
+                    p += 1
+                if p < end and s[p] in ";,":
+                    p += 1
+            elif p < end and s[p] == ";":
+                p += 1
+            doc_start = find_preceding_doc_comments(raw, line_starts, first_token_pos, start)
+            items.append(raw[doc_start:p].strip("\n"))
+            i = p
+            continue
+
+        # Associated types inside `pub trait`
+        if in_trait_or_extern:
+            m_assoc = re.match(r"\btype\s+[A-Za-z_][A-Za-z0-9_]*", s[scan:end])
+            if m_assoc:
+                p = scan + m_assoc.end()
+                while p < end and s[p] != ";":
+                    if s[p] == "{":
+                        p = match_delim(s, p, "{", "}")
+                    else:
+                        p += 1
+                if p < end and s[p] == ";":
+                    p += 1
+                doc_start = find_preceding_doc_comments(raw, line_starts, first_token_pos, start)
+                items.append(raw[doc_start:p].strip("\n"))
+                i = p
+                continue
+
+        # pub struct / pub enum / pub union / pub type
+        m_type = re.match(r"\bpub\s+(?P<kw>struct|enum|union|type)\s+[A-Za-z_][A-Za-z0-9_]*", s[scan:end])
+        if m_type:
+            kw = m_type.group("kw")
+            p = scan + m_type.end()
+            while p < end:
+                if s[p] == ";":
+                    p += 1
+                    break
+                if s[p] == "{" and kw != "type":
+                    p = match_delim(s, p, "{", "}")
+                    break
+                p += 1
+            doc_start = find_preceding_doc_comments(raw, line_starts, first_token_pos, start)
+            items.append(raw[doc_start:p].strip("\n"))
+            type_count += 1
+            i = p
+            continue
+
+        # pub trait ... { ... }
+        m_trait = re.match(r"\b(?:unsafe\s+)?pub\s+(?:unsafe\s+)?trait\s+[A-Za-z_][A-Za-z0-9_]*", s[scan:end])
+        if m_trait:
+            p = scan + m_trait.end()
+            ad = 0
+            while p < end:
+                if s[p] == "<":
+                    ad += 1
+                elif s[p] == ">" and s[p - 1] != "-":
+                    ad = max(0, ad - 1)
+                elif ad == 0 and s[p] in "{;":
+                    break
+                p += 1
+            doc_start = find_preceding_doc_comments(raw, line_starts, first_token_pos, start)
+            if p < end and s[p] == "{":
+                b_end = match_delim(s, p, "{", "}")
+                hdr = raw[doc_start : p + 1].rstrip()
+                sub_items, sub_fns, _ = slice_rt_region(
+                    raw, s, line_starts, p + 1, b_end - 1, in_trait_or_extern=True
+                )
+                body_txt = "\n\n".join(sub_items)
+                items.append(f"{hdr}\n{body_txt}\n}}" if body_txt else f"{hdr}\n}}")
+                fn_count += sub_fns
+                type_count += 1
+                i = b_end
+                continue
+
+        # [unsafe] impl ... { ... }
+        m_impl = re.match(r"\b(?:unsafe\s+)?impl\b", s[scan:end])
+        if m_impl:
+            p = scan + m_impl.end()
+            ad = pd = 0
+            while p < end:
+                if s[p] == "<":
+                    ad += 1
+                elif s[p] == ">" and s[p - 1] != "-":
+                    ad = max(0, ad - 1)
+                elif s[p] == "(":
+                    pd += 1
+                elif s[p] == ")":
+                    pd = max(0, pd - 1)
+                elif ad == 0 and pd == 0 and s[p] == "{":
+                    break
+                p += 1
+            if p < end and s[p] == "{":
+                b_end = match_delim(s, p, "{", "}")
+                sub_items, sub_fns, sub_types = slice_rt_region(
+                    raw, s, line_starts, p + 1, b_end - 1, in_impl=True
+                )
+                if sub_items:
+                    doc_start = find_preceding_doc_comments(raw, line_starts, first_token_pos, start)
+                    hdr = raw[doc_start : p + 1].rstrip()
+                    items.append(f"{hdr}\n" + "\n\n".join(sub_items) + "\n}")
+                    fn_count += sub_fns
+                    type_count += sub_types
+                i = b_end
+                continue
+
+        # [unsafe] extern ["ABI"] { ... }
+        m_ext = re.match(r'\b(?:unsafe\s+)?extern(?:\s+"[^"]*")?\s*\{', s[scan:end])
+        if m_ext:
+            b_open = scan + m_ext.end() - 1
+            b_end = match_delim(s, b_open, "{", "}")
+            sub_items, sub_fns, _ = slice_rt_region(
+                raw, s, line_starts, b_open + 1, b_end - 1, in_trait_or_extern=True
+            )
+            if sub_items:
+                doc_start = find_preceding_doc_comments(raw, line_starts, first_token_pos, start)
+                hdr = raw[doc_start : b_open + 1].rstrip()
+                items.append(f"{hdr}\n" + "\n\n".join(sub_items) + "\n}")
+                fn_count += sub_fns
+            i = b_end
+            continue
+
+        # Inline pub mod <name> { ... }
+        m_mod = re.match(r"\bpub\s+mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", s[scan:end])
+        if m_mod:
+            b_open = scan + m_mod.end() - 1
+            b_end = match_delim(s, b_open, "{", "}")
+            sub_items, sub_fns, sub_types = slice_rt_region(raw, s, line_starts, b_open + 1, b_end - 1)
+            if sub_items:
+                doc_start = find_preceding_doc_comments(raw, line_starts, first_token_pos, start)
+                hdr = raw[doc_start : b_open + 1].rstrip()
+                items.append(f"{hdr}\n" + "\n\n".join(sub_items) + "\n}")
+                fn_count += sub_fns
+                type_count += sub_types
+            i = b_end
+            continue
+
+        # Functions
+        m_pub_fn = re.match(
+            r"\bpub\s+(?:(?:const|async|unsafe|safe|final)\s+|extern\s+(?:\"[^\"]*\"\s+)?)*"
+            r"fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)",
+            s[scan:end],
+        )
+        m_any_fn = re.match(
+            r"\b(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|safe|final)\s+|extern\s+(?:\"[^\"]*\"\s+)?)*"
+            r"fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)",
+            s[scan:end],
+        )
+        if m_pub_fn or m_any_fn:
+            m_fn = m_pub_fn or m_any_fn
+            assert m_fn is not None
+            is_pub = m_pub_fn is not None
+            sig_end, body_open, item_end, has_clauses = scan_rt_fn_for_slice(s, scan + m_fn.end())
+            keep = is_pub or in_trait_or_extern or (in_impl and (has_clauses or has_unconfined))
+            if keep:
+                doc_start = find_preceding_doc_comments(raw, line_starts, first_token_pos, start)
+                sig_text = raw[doc_start:sig_end].rstrip()
+                if body_open is not None:
+                    first_line = sig_text.splitlines()[0] if sig_text else ""
+                    ind_m = re.match(r"^([ \t]*)", first_line)
+                    ind = ind_m.group(1) if ind_m else ""
+                    if "\n" in sig_text:
+                        items.append(f"{sig_text}\n{ind}{{ /* body elided */ }}")
+                    else:
+                        items.append(f"{sig_text} {{ /* body elided */ }}")
+                else:
+                    items.append(f"{sig_text};")
+                fn_count += 1
+            i = max(item_end, scan + 1)
+            continue
+
+        # Skip other items cleanly up to `;` or balanced `{ ... }`
+        p = scan
+        while p < end and s[p] not in ";{":
+            p += 1
+        if p < end and s[p] == "{":
+            i = match_delim(s, p, "{", "}")
+        elif p < end and s[p] == ";":
+            i = p + 1
+        else:
+            i = end
+
+    return items, fn_count, type_count
+
+
+def slice_rt_file(raw: str) -> Tuple[str, int, int]:
+    stripped = strip_rt_comments_and_strings(raw)
+    line_starts = [0]
+    for idx, ch in enumerate(raw):
+        if ch == "\n":
+            line_starts.append(idx + 1)
+
+    mod_docs: List[str] = []
+    for ln in raw.splitlines():
+        st = ln.strip()
+        if st.startswith("//!"):
+            mod_docs.append(ln.rstrip())
+        elif st.startswith("//") or not st:
+            if mod_docs and not st:
+                mod_docs.append("")
+            continue
+        else:
+            break
+    while mod_docs and mod_docs[-1] == "":
+        mod_docs.pop()
+
+    items, fn_count, type_count = slice_rt_region(raw, stripped, line_starts, 0, len(stripped))
+    parts: List[str] = []
+    if mod_docs:
+        parts.append("\n".join(mod_docs))
+    parts.extend(items)
+    return "\n\n".join(parts), fn_count, type_count
+
+
+def split_antt_top_level_eq_after_colon(raw_lines: Sequence[str], stripped_lines: Sequence[str]) -> List[str]:
+    res: List[str] = []
+    seen_colon = False
+    depth = 0
+    opens = set("({[⦃")
+    closes = set(")}]⦄")
+    for rline, sline in zip(raw_lines, stripped_lines):
+        cut_idx: Optional[int] = None
+        i = 0
+        while i < len(sline):
+            c = sline[i]
+            if c in opens:
+                depth += 1
+            elif c in closes:
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                if c == ":" and (i + 1 >= len(sline) or sline[i + 1] != "="):
+                    seen_colon = True
+                elif seen_colon and c == "=":
+                    prev_c = sline[i - 1] if i > 0 else ""
+                    next_c = sline[i + 1] if i + 1 < len(sline) else ""
+                    if prev_c not in "=!<>:" and next_c not in "=>":
+                        cut_idx = i
+                        break
+            i += 1
+        if cut_idx is not None:
+            prefix = rline[:cut_idx].rstrip()
+            if prefix:
+                res.append(prefix)
+            break
+        res.append(rline.rstrip())
+    return res
+
+
+def slice_antt_file(raw: str) -> Tuple[str, int, int]:
+    stripped = strip_comments_and_strings(raw)
+    rlines = raw.splitlines()
+    slines = stripped.splitlines()
+    n = len(rlines)
+
+    blocks: List[str] = []
+    pub_count = 0
+    type_count = 0
+
+    idx = 0
+    hdr: List[str] = []
+    while idx < n:
+        st = rlines[idx].strip()
+        if st.startswith("--"):
+            hdr.append(rlines[idx].rstrip())
+            idx += 1
+        elif not st and hdr:
+            hdr.append("")
+            idx += 1
+        else:
+            break
+    while hdr and hdr[-1] == "":
+        hdr.pop()
+    if hdr:
+        blocks.append("\n".join(hdr))
+
+    data_rec_re = re.compile(r"^(?P<ind>\s*)(?:pub\s+)?(?:data|record)\b")
+    axiom_re = re.compile(r"^(?P<ind>\s*)(?:(?:pub|private)\s+)?axiom\b")
+    pub_sig_re = re.compile(
+        r"^(?P<ind>\s*)(?:(?:abbrev|abstract|opaque|instance|unfoldable)\s+)*pub\s+"
+        r"(?:(?:abbrev|abstract|opaque|instance|unfoldable)\s+)*"
+        r"(?!(?:data|record|mod|from|use|axiom|open|ruleset|syntax|notation|infix|infixl|infixr|prefix|postfix)\b)"
+        r"(?P<name>[^\s:{⦃(=]+)"
+    )
+
+    def preceding_comments(line_idx: int) -> List[str]:
+        cmts: List[str] = []
+        j = line_idx - 1
+        while j >= idx:
+            s = rlines[j].strip()
+            if s.startswith("--"):
+                cmts.append(rlines[j].rstrip())
+                j -= 1
+            else:
+                break
+        cmts.reverse()
+        return cmts
+
+    i = idx
+    while i < n:
+        sline = slines[i]
+        if not sline.strip():
+            i += 1
+            continue
+
+        m_dr = data_rec_re.match(sline)
+        if m_dr:
+            base_ind = len(m_dr.group("ind"))
+            cmts = preceding_comments(i)
+            item_lines = list(cmts) + [rlines[i].rstrip()]
+            i += 1
+            while i < n:
+                if not slines[i].strip():
+                    k = i + 1
+                    while k < n and not slines[k].strip():
+                        k += 1
+                    if k < n and (len(slines[k]) - len(slines[k].lstrip(" "))) > base_ind:
+                        item_lines.append("")
+                        i += 1
+                        continue
+                    break
+                cur_ind = len(slines[i]) - len(slines[i].lstrip(" "))
+                if cur_ind > base_ind:
+                    item_lines.append(rlines[i].rstrip())
+                    i += 1
+                else:
+                    break
+            blocks.append("\n".join(item_lines))
+            type_count += 1
+            continue
+
+        m_ax = axiom_re.match(sline)
+        if m_ax:
+            base_ind = len(m_ax.group("ind"))
+            cmts = preceding_comments(i)
+            item_lines = list(cmts) + [rlines[i].rstrip()]
+            i += 1
+            while i < n and slines[i].strip() and (len(slines[i]) - len(slines[i].lstrip(" "))) > base_ind:
+                item_lines.append(rlines[i].rstrip())
+                i += 1
+            blocks.append("\n".join(item_lines))
+            pub_count += 1
+            continue
+
+        m_pub = pub_sig_re.match(sline)
+        if m_pub:
+            base_ind = len(m_pub.group("ind"))
+            cmts = preceding_comments(i)
+            raw_sig = [rlines[i]]
+            str_sig = [slines[i]]
+            i += 1
+            while i < n and slines[i].strip():
+                cur_ind = len(slines[i]) - len(slines[i].lstrip(" "))
+                if cur_ind > base_ind:
+                    raw_sig.append(rlines[i])
+                    str_sig.append(slines[i])
+                    i += 1
+                else:
+                    break
+            cleaned_sig = split_antt_top_level_eq_after_colon(raw_sig, str_sig)
+            blocks.append("\n".join(list(cmts) + cleaned_sig))
+            pub_count += 1
+            continue
+
+        i += 1
+
+    return "\n\n".join(blocks), pub_count, type_count
+
+
+def build_spec_slice_markdown(target: Path, target_display: str) -> Tuple[str, int, int, int]:
+    base_dir, files = collect_target_files(target)
+    sections: List[Tuple[str, str, str, int, int]] = []
+    total_fns = 0
+    total_types = 0
+
+    for path in files:
+        rel_path = path.name if target.is_file() else path.relative_to(base_dir).as_posix()
+        raw = path.read_text(encoding="utf-8")
+        if path.suffix == ".rt":
+            sliced, fns, types = slice_rt_file(raw)
+            lang = "rust"
+        else:
+            sliced, fns, types = slice_antt_file(raw)
+            lang = "antt"
+        if sliced.strip():
+            sections.append((rel_path, lang, sliced.strip(), fns, types))
+            total_fns += fns
+            total_types += types
+
+    lines: List[str] = [
+        "# Implementation-Blind Specification Review Bundle",
+        "",
+        f"- **Target:** `{target_display}`",
+        f"- **Files Included:** {len(sections)} (of {len(files)} scanned)",
+        f"- **Public Signatures / Theorems:** {total_fns:,}",
+        f"- **Type / Data / Trait Definitions:** {total_types:,}",
+        "- **Review Mode:** Implementation bodies (`{ ... }`) and proof terms (`= ...`) elided to eliminate implementation confirmation bias.",
+        "",
+    ]
+
+    if not sections:
+        lines.append("_No public specifications or type definitions found._")
+    else:
+        for rel_path, lang, sliced, fns, types in sections:
+            lines.append("---")
+            lines.append("")
+            lines.append(f"## `{rel_path}` ({fns} signature(s), {types} type/trait definition(s))")
+            lines.append("")
+            lines.append(f"```{lang}")
+            lines.append(sliced)
+            lines.append("```")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n", len(sections), total_fns, total_types
+
+
+def cmd_spec_slice(args: argparse.Namespace) -> int:
+    target = Path(os.path.abspath(os.path.expanduser(args.path)))
+    if not target.exists():
+        print(f"[antt-kit spec-slice] Error: path not found: {args.path}", file=sys.stderr)
+        return 2
+
+    display_target = format_display_path(args.path, target)
+    bundle_md, file_count, fn_count, type_count = build_spec_slice_markdown(target, display_target)
+
+    if args.output:
+        out_path = Path(args.output).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(bundle_md, encoding="utf-8")
+        out_disp = format_display_path(args.output, out_path)
+        print(
+            f"[antt-kit spec-slice] Wrote specification review bundle "
+            f"({file_count} file(s), {fn_count} signature(s), {type_count} type/trait definition(s)) "
+            f"to {out_disp}"
+        )
+    else:
+        sys.stdout.write(bundle_md)
+    return 0
+
+
+# ============================================================================
+# Package Scaffolder, Dual-Kernel Auditor & Benchmark CLI (`init`, `audit`, `bench`)
+# ============================================================================
 
 
 def load_project_config(project_dir: Path) -> Dict[str, object]:
@@ -836,7 +2228,7 @@ GITIGNORE_TEMPLATE = """.cache/
 def cmd_init(args: argparse.Namespace) -> int:
     target_dir = Path(args.target_dir).expanduser().resolve()
     lib_name = sanitize_lib_name(args.name) if args.name else sanitize_lib_name(target_dir.name)
-    std_mount = args.std_path if args.std_path else str(DEFAULT_STD_PATH)
+    std_mount = args.std_path if args.std_path else resolve_default_std_mount(target_dir)
 
     proj_json_path = target_dir / "antt-project.json"
     if proj_json_path.exists() and not args.force:
@@ -1114,8 +2506,12 @@ def cmd_bench(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="antt-kit",
-        description="Zero-dependency package scaffolder, threat-model auditor, and benchmark CLI for AnTT.",
+        description=(
+            "Zero-dependency package scaffolder, dual-kernel threat-model auditor, "
+            "static contract-gap linter, spec slicer, and benchmark CLI for AnTT & Rattle."
+        ),
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     # antt-kit init
@@ -1124,7 +2520,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--name", help="Library name in antt-project.json (default: derived from target_dir)")
     p_init.add_argument(
         "--std-path",
-        help=f"Path to AnTT standard library mount (default: {DEFAULT_STD_PATH})",
+        help="Path to AnTT standard library mount (default: auto-detected relative antt/lib)",
     )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing antt-project.json if present")
     p_init.set_defaults(func=cmd_init)
@@ -1150,6 +2546,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--antt-bin", help="Override path to the 'antt' executable")
     p_bench.add_argument("--antt-core-bin", help="Override path to the 'antt-core' executable")
     p_bench.set_defaults(func=cmd_bench)
+
+    # antt-kit contract-lint
+    p_lint = sub.add_parser(
+        "contract-lint",
+        help="Scan .rt and .antt files for static contract under-specification patterns",
+    )
+    p_lint.add_argument("path", help="File or directory of .rt / .antt sources to analyze")
+    p_lint.add_argument("--markdown", action="store_true", help="Format report as GitHub-Flavored Markdown")
+    p_lint.add_argument("--json", action="store_true", help="Format report as JSON")
+    p_lint.add_argument(
+        "--max-findings",
+        type=int,
+        default=None,
+        help="Maximum number of individual findings to display while preserving full summary counts",
+    )
+    p_lint.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero (1) if one or more contract under-specification findings are detected",
+    )
+    p_lint.set_defaults(func=cmd_contract_lint)
+
+    # antt-kit spec-slice
+    p_slice = sub.add_parser(
+        "spec-slice",
+        help="Generate an implementation-blind specification review bundle (Markdown) from .rt and .antt files",
+    )
+    p_slice.add_argument("path", help="File or directory of .rt / .antt sources to slice")
+    p_slice.add_argument("-o", "--output", help="Write Markdown review bundle to file instead of stdout")
+    p_slice.set_defaults(func=cmd_spec_slice)
 
     return parser
 

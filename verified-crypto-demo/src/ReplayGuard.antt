@@ -1,0 +1,219 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Author: Abdulaziz Akraa (abdulaziz-1akraa)
+--
+-- Formally Verified Stateful Network Anti-Replay Monotonic Nonce Guard in AnTT
+-- 1. Total Decidable Strict Comparison (lt_bool, lt_irrefl, lt_suc_self, lt_suc_add, two-way < / ≤ reflection)
+-- 2. Stateful Nonce Guard & Bidirectional Contract (Decision, check_nonce, fresh_nonce_accepted,
+--    stale_or_equal_rejected_and_unchanged, converse characterization of accept & reject_replay)
+-- 3. Monotonic State & Replay-Freedom Invariants (high_water_monotonic, no_double_accept,
+--    process_nonces_monotonic, no_delayed_replay)
+
+from std.Bool use Bool, false, false≢true, true, true≢false
+from std.List use List, [], ◌∷◌
+from std.Nat use
+    le_of_lt, le_refl, le_trans, not-suc-le-zero, suc, suc-add, suc-le-suc, zero, zero-le,
+    zero-lt-suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- 1. Total Boolean Strict Comparison on ℕ and Reflection to < / ≤
+-- ============================================================================
+
+abbrev pub lt_bool : ℕ → ℕ → Bool
+lt_bool zero    zero    = false
+lt_bool zero    (suc _) = true
+lt_bool (suc _) zero    = false
+lt_bool (suc m) (suc n) = lt_bool m n
+
+pub lt_irrefl : (n : ℕ) → lt_bool n n ≡ false
+lt_irrefl zero    = refl
+lt_irrefl (suc n) = lt_irrefl n
+
+pub lt_suc_self : (n : ℕ) → lt_bool n (suc n) ≡ true
+lt_suc_self zero    = refl
+lt_suc_self (suc n) = lt_suc_self n
+
+pub lt_suc_add : (h d : ℕ) → lt_bool h (suc (h + d)) ≡ true
+lt_suc_add zero    _ = refl
+lt_suc_add (suc h) d = ap (lt_bool h) (suc-add h d) ∙ lt_suc_add h d
+
+pub lt_bool_sound : (m n : ℕ) → lt_bool m n ≡ true → m < n
+lt_bool_sound zero    zero    h = absurd (false≢true h)
+lt_bool_sound zero    (suc n) _ = zero-lt-suc n
+lt_bool_sound (suc _) zero    h = absurd (false≢true h)
+lt_bool_sound (suc m) (suc n) h = suc-le-suc (lt_bool_sound m n h)
+
+pub lt_bool_complete : (m n : ℕ) → m < n → lt_bool m n ≡ true
+lt_bool_complete zero    zero    h              = absurd (not-suc-le-zero h)
+lt_bool_complete zero    (suc _) _              = refl
+lt_bool_complete (suc _) zero    h              = absurd (not-suc-le-zero h)
+lt_bool_complete (suc m) (suc n) (suc-le-suc h) = lt_bool_complete m n h
+
+pub lt_bool_false_sound : (m n : ℕ) → lt_bool m n ≡ false → n ≤ m
+lt_bool_false_sound zero    zero    _ = zero-le
+lt_bool_false_sound zero    (suc _) h = absurd (true≢false h)
+lt_bool_false_sound (suc _) zero    _ = zero-le
+lt_bool_false_sound (suc m) (suc n) h = suc-le-suc (lt_bool_false_sound m n h)
+
+pub lt_bool_false_complete : (m n : ℕ) → n ≤ m → lt_bool m n ≡ false
+lt_bool_false_complete zero    zero    _              = refl
+lt_bool_false_complete zero    (suc _) h              = absurd (not-suc-le-zero h)
+lt_bool_false_complete (suc _) zero    _              = refl
+lt_bool_false_complete (suc m) (suc n) (suc-le-suc h) = lt_bool_false_complete m n h
+
+-- ============================================================================
+-- 2. Stateful Monotonic Nonce Guard & Complete Bidirectional Contract
+-- ============================================================================
+
+pub data Decision : Type 0 where
+  accept        : Decision
+  reject_replay : Decision
+
+abbrev decision_code : Decision → Type 0
+decision_code Decision.accept        = Unit
+decision_code Decision.reject_replay = ⊥
+
+pub accept_ne_reject : (Decision.accept ≡ Decision.reject_replay) → ⊥
+accept_ne_reject e = subst decision_code e tt
+
+pub reject_ne_accept : (Decision.reject_replay ≡ Decision.accept) → ⊥
+reject_ne_accept e = subst decision_code (sym e) tt
+
+abbrev pub check_nonce_branch : Bool → ℕ → ℕ → (Decision × ℕ)
+check_nonce_branch true  _    nonce = (Decision.accept, nonce)
+check_nonce_branch false high _     = (Decision.reject_replay, high)
+
+-- Given current high-water mark `high` and incoming packet `nonce`, returns
+-- `(decision, next_high_water)`.
+abbrev pub check_nonce : ℕ → ℕ → (Decision × ℕ)
+check_nonce high nonce = check_nonce_branch (lt_bool high nonce) high nonce
+
+-- Forward Completeness (Acceptance + State Advance):
+-- Every strictly fresh nonce is accepted and advances high-water to `nonce`.
+pub fresh_nonce_accepted : (high nonce : ℕ)
+    → lt_bool high nonce ≡ true
+    → check_nonce high nonce ≡ (Decision.accept, nonce)
+fresh_nonce_accepted high nonce h =
+  ap (λ b. check_nonce_branch b high nonce) h
+
+pub fresh_lt_accepted : (high nonce : ℕ)
+    → high < nonce
+    → check_nonce high nonce ≡ (Decision.accept, nonce)
+fresh_lt_accepted high nonce h =
+  fresh_nonce_accepted high nonce (lt_bool_complete high nonce h)
+
+pub fresh_step_accepted : (high delta : ℕ)
+    → check_nonce high (suc (high + delta)) ≡ (Decision.accept, suc (high + delta))
+fresh_step_accepted high delta =
+  fresh_nonce_accepted high (suc (high + delta)) (lt_suc_add high delta)
+
+-- Forward Rejection + Strict State Frame Condition:
+-- Any stale or duplicate nonce (`lt_bool high nonce ≡ false`, i.e., `nonce ≤ high`)
+-- is rejected AND leaves the high-water mark strictly unchanged (`high`).
+pub stale_or_equal_rejected_and_unchanged : (high nonce : ℕ)
+    → lt_bool high nonce ≡ false
+    → check_nonce high nonce ≡ (Decision.reject_replay, high)
+stale_or_equal_rejected_and_unchanged high nonce h =
+  ap (λ b. check_nonce_branch b high nonce) h
+
+pub equal_nonce_rejected : (n : ℕ)
+    → check_nonce n n ≡ (Decision.reject_replay, n)
+equal_nonce_rejected n =
+  stale_or_equal_rejected_and_unchanged n n (lt_irrefl n)
+
+pub stale_le_rejected_and_unchanged : (high nonce : ℕ)
+    → nonce ≤ high
+    → check_nonce high nonce ≡ (Decision.reject_replay, high)
+stale_le_rejected_and_unchanged high nonce h =
+  stale_or_equal_rejected_and_unchanged high nonce (lt_bool_false_complete high nonce h)
+
+-- Converse Acceptance Soundness:
+-- `Decision.accept` is impossible unless `high < nonce` AND state updates to `nonce`.
+pub accepted_implies_fresh : (high nonce : ℕ)
+    → (check_nonce high nonce).0 ≡ Decision.accept
+    → (high < nonce) × ((check_nonce high nonce).1 ≡ nonce)
+accepted_implies_fresh high nonce h_acc = go (lt_bool high nonce) refl h_acc
+  where
+    go : (b : Bool)
+        → lt_bool high nonce ≡ b
+        → (check_nonce_branch b high nonce).0 ≡ Decision.accept
+        → (high < nonce) × ((check_nonce_branch b high nonce).1 ≡ nonce)
+    go true  e _   = (lt_bool_sound high nonce e, refl)
+    go false _ bad = absurd (reject_ne_accept bad)
+
+-- Converse Rejection Soundness:
+-- `Decision.reject_replay` implies `nonce ≤ high` AND state remains strictly `high`.
+pub rejected_implies_stale_and_unchanged : (high nonce : ℕ)
+    → (check_nonce high nonce).0 ≡ Decision.reject_replay
+    → (nonce ≤ high) × ((check_nonce high nonce).1 ≡ high)
+rejected_implies_stale_and_unchanged high nonce h_rej = go (lt_bool high nonce) refl h_rej
+  where
+    go : (b : Bool)
+        → lt_bool high nonce ≡ b
+        → (check_nonce_branch b high nonce).0 ≡ Decision.reject_replay
+        → (nonce ≤ high) × ((check_nonce_branch b high nonce).1 ≡ high)
+    go true  _ bad = absurd (accept_ne_reject bad)
+    go false e _   = (lt_bool_false_sound high nonce e, refl)
+
+-- ============================================================================
+-- 3. Monotonic High-Water Mark & Immediate / Delayed Anti-Replay Invariants
+-- ============================================================================
+
+-- High-water mark never decreases for ANY `high` and ANY incoming `nonce`.
+pub high_water_monotonic : (high nonce : ℕ)
+    → high ≤ (check_nonce high nonce).1
+high_water_monotonic high nonce = go (lt_bool high nonce) refl
+  where
+    go : (b : Bool) → lt_bool high nonce ≡ b → high ≤ (check_nonce_branch b high nonce).1
+    go true  e = le_of_lt (lt_bool_sound high nonce e)
+    go false _ = le_refl high
+
+-- Post-check upper-bound: whether accepted or rejected, the resulting high-water
+-- mark is always at least `nonce`.
+pub nonce_le_next_high : (high nonce : ℕ)
+    → nonce ≤ (check_nonce high nonce).1
+nonce_le_next_high high nonce = go (lt_bool high nonce) refl
+  where
+    go : (b : Bool) → lt_bool high nonce ≡ b → nonce ≤ (check_nonce_branch b high nonce).1
+    go true  _ = le_refl nonce
+    go false e = lt_bool_false_sound high nonce e
+
+-- Immediate Replay Freedom: After processing `(high, nonce)`, re-submitting the
+-- same `nonce` against the updated state ALWAYS rejects and preserves state,
+-- regardless of whether the first submission was fresh or already stale.
+pub no_double_accept : (high nonce : ℕ)
+    → check_nonce (check_nonce high nonce).1 nonce
+      ≡ (Decision.reject_replay, (check_nonce high nonce).1)
+no_double_accept high nonce = go (lt_bool high nonce) refl
+  where
+    go : (b : Bool)
+        → lt_bool high nonce ≡ b
+        → check_nonce (check_nonce_branch b high nonce).1 nonce
+          ≡ (Decision.reject_replay, (check_nonce_branch b high nonce).1)
+    go true  _ = equal_nonce_rejected nonce
+    go false e = stale_or_equal_rejected_and_unchanged high nonce e
+
+-- Stream high-water evolution across an arbitrary sequence of incoming packet nonces.
+abbrev pub process_nonces : ℕ → List ℕ → ℕ
+process_nonces high []       = high
+process_nonces high (n ∷ ns) = process_nonces (check_nonce high n).1 ns
+
+pub process_nonces_monotonic : (high : ℕ) (ns : List ℕ)
+    → high ≤ process_nonces high ns
+process_nonces_monotonic high []       = le_refl high
+process_nonces_monotonic high (n ∷ ns) =
+  le_trans (high_water_monotonic high n) (process_nonces_monotonic (check_nonce high n).1 ns)
+
+-- Delayed Stream Replay Freedom: Once `nonce` has been seen, replaying `nonce` after
+-- ANY arbitrary sequence of subsequent packets `later` is guaranteed to be rejected
+-- with state strictly unchanged.
+pub no_delayed_replay : (high nonce : ℕ) (later : List ℕ)
+    → check_nonce (process_nonces (check_nonce high nonce).1 later) nonce
+      ≡ (Decision.reject_replay, process_nonces (check_nonce high nonce).1 later)
+no_delayed_replay high nonce later =
+  stale_le_rejected_and_unchanged
+    (process_nonces (check_nonce high nonce).1 later)
+    nonce
+    (le_trans
+      (nonce_le_next_high high nonce)
+      (process_nonces_monotonic (check_nonce high nonce).1 later))

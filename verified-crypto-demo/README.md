@@ -1,12 +1,12 @@
-# Formally Verified Symmetric Cryptography & Bounded Systems Primitives in AnTT (Rattle Ecosystem)
+# Formally Verified Cryptography, Merkle Integrity & Anti-Replay Systems Primitives in AnTT (Rattle Ecosystem)
 
-Hands-on developer showcase proving **compile-time mathematical correctness** for symmetric encryption and zero-bounds-check systems primitives using **AnTT** — Anthropic's Cartesian cubical proof assistant powering the **Rattle** systems programming language.
+Hands-on developer showcase proving **compile-time mathematical correctness** and **complete bidirectional security contracts** for symmetric encryption, binary Merkle tree inclusion verifiers, stateful network anti-replay guards, and zero-bounds-check systems primitives using **AnTT** — Anthropic's Cartesian cubical proof assistant powering the **Rattle** systems programming language.
 
-Instead of relying solely on unit tests or runtime length/bounds assertions, every primitive in [`src/CipherProofs.antt`](src/CipherProofs.antt) and [`src/ArxAndRingBuffer.antt`](src/ArxAndRingBuffer.antt) carries machine-checked mathematical proofs verified by **both** AnTT's parallel fast kernel and `antt-core` (the minimal Aeneas-verified reference kernel), using **zero axioms** and **zero native extensions**.
+Instead of relying solely on unit tests, runtime assertions, or one-sided completeness proofs, every primitive in [`src/CipherProofs.antt`](src/CipherProofs.antt), [`src/ArxAndRingBuffer.antt`](src/ArxAndRingBuffer.antt), [`src/MerkleIntegrity.antt`](src/MerkleIntegrity.antt), and [`src/ReplayGuard.antt`](src/ReplayGuard.antt) carries machine-checked mathematical proofs verified by **both** AnTT's parallel fast kernel and `antt-core --kernel proved` (the minimal Aeneas-verified reference kernel), using **zero axioms** and **zero native extensions**.
 
 ---
 
-## What Is Proved (`71` Admitted Declarations, `0` Rejected, `0` Holes)
+## What Is Proved (`126` Admitted Declarations, `0` Rejected, `0` Holes)
 
 ### Module 1: [`src/CipherProofs.antt`](src/CipherProofs.antt) (`26` Declarations)
 
@@ -49,6 +49,37 @@ rx_cipher_correct (k ∷ ks) msg =
   ∙ rx_cipher_correct ks msg
 ```
 
+### Module 3: [`src/MerkleIntegrity.antt`](src/MerkleIntegrity.antt) (`27` Declarations)
+
+8. **Generic Binary Merkle Inclusion Verifier & Sub-Path Composition (`compute_root`, `verify_inclusion`, `compute_root_append`)**
+   Models bottom-up Merkle inclusion paths (`Side`, `MerkleStep Hash`, `MerklePath Hash`, `step_hash`, `compute_root`, `verify_inclusion`) over any `{Hash : Type 0}` and compression function `H : Hash → Hash → Hash`. Proves path composition (`compute_root H (p₁ ++ p₂) leaf ≡ compute_root H p₂ (compute_root H p₁ leaf)`) and bidirectional boolean verifier completeness/rejection (`verify_inclusion_complete`, `verify_inclusion_compose`, `verify_inclusion_sound`, `verify_inclusion_rejects_mismatch`).
+9. **Converse Collision-Bound Soundness & Tamper Rejection (`merkle_witness_unique`, `merkle_path_injective`, `merkle_forged_leaf_rejected`)**
+   Given collision-resistance (`HashInjective H`), proves by structural induction that matching roots along matching tree directions uniquely determine **both** the leaf (`merkle_witness_unique`) **and** every sibling witness hash along the path (`merkle_path_injective`), guaranteeing that any forged leaf or tampered sibling path evaluates `verify_inclusion` to `false`.
+
+```antt
+pub merkle_witness_unique : {Hash : Type 0}
+    (H : Hash → Hash → Hash)
+    (inj : HashInjective H)
+    (path₁ path₂ : MerklePath Hash)
+    (leaf₁ leaf₂ : Hash)
+    → path_sides path₁ ≡ path_sides path₂
+    → compute_root H path₁ leaf₁ ≡ compute_root H path₂ leaf₂
+    → leaf₁ ≡ leaf₂
+```
+
+### Module 4: [`src/ReplayGuard.antt`](src/ReplayGuard.antt) (`28` Declarations)
+
+10. **Decidable Strict Comparison & Bidirectional Anti-Replay Contract (`lt_bool`, `check_nonce`)**
+    Models a stateful monotonic packet nonce guard (`Decision = accept | reject_replay`, `check_nonce : ℕ → ℕ → (Decision × ℕ)`) over a verified boolean comparator `lt_bool` reflected two-ways onto `<` and `≤`. Proves both forward acceptance (`fresh_nonce_accepted`, `fresh_step_accepted`), forward rejection **with strict state frame preservation** (`stale_or_equal_rejected_and_unchanged`, `equal_nonce_rejected`), and converse characterizations (`accepted_implies_fresh`, `rejected_implies_stale_and_unchanged`).
+11. **Monotonic High-Water Mark & Immediate / Delayed Stream Replay Freedom (`high_water_monotonic`, `no_double_accept`, `no_delayed_replay`)**
+    Proves `high ≤ (check_nonce high nonce).1` for **all** `high` and **all** `nonce`, immediate replay rejection (`no_double_accept` — whether the first packet was fresh or already stale), and multi-packet stream replay rejection across any arbitrary burst of subsequent packets (`process_nonces_monotonic`, `no_delayed_replay`).
+
+```antt
+pub no_double_accept : (high nonce : ℕ)
+    → check_nonce (check_nonce high nonce).1 nonce
+      ≡ (Decision.reject_replay, (check_nonce high nonce).1)
+```
+
 ---
 
 ## Verification Benchmark Results
@@ -57,11 +88,16 @@ Measured on **x86-64 Linux (WSL2 Ubuntu)** — **13th Gen Intel(R) Core(TM) i7-1
 
 | Verification Stage | Scope Checked | Time | Verdict |
 |---|---|---|---|
-| **Cold Cache (`antt check`)** | `std` + `verified_crypto` (88 modules, **2,249 declarations**) | **1.75 s** | `0 rejected, 0 holes` |
-| **Warm Incremental Cache (`antt check`)** | 88 modules, **2,249 declarations** | **0.02 s** (~87x faster) | `0 rejected, 0 holes` |
-| **Minimal Reference Kernel (`antt-core`)** | Transitive closure of `feistel_cipher_correct` (33 kernel items) | **< 0.05 s** | `passed (axioms: none, native: 0)` |
-| **Minimal Reference Kernel (`antt-core`)** | Transitive closure of `rx_cipher_correct` (50 kernel items) | **< 0.05 s** | `passed (axioms: none, native: 0)` |
-| **Minimal Reference Kernel (`antt-core`)** | Transitive closure of `cursor_next_wraps` (37 kernel items) | **< 0.05 s** | `passed (axioms: none, native: 0)` |
+| **Cold Cache (`antt check`)** | `std` + `verified_crypto` (90 modules, **2,304 declarations**) | **1.00 s** | `0 rejected, 0 holes` |
+| **Warm Incremental Cache (`antt check`)** | 90 modules, **2,304 declarations** | **0.01 s** (~100x faster) | `0 rejected, 0 holes` |
+| **Aeneas-Proved Kernel (`antt-core --kernel proved`)** | Transitive closure of `feistel_cipher_correct` (33 kernel items) | **< 0.40 s** | `passed (axioms: none, native: 0)` |
+| **Aeneas-Proved Kernel (`antt-core --kernel proved`)** | Transitive closure of `rx_cipher_correct` (50 kernel items) | **< 0.40 s** | `passed (axioms: none, native: 0)` |
+| **Aeneas-Proved Kernel (`antt-core --kernel proved`)** | Transitive closure of `cursor_next_wraps` (37 kernel items) | **< 0.40 s** | `passed (axioms: none, native: 0)` |
+| **Aeneas-Proved Kernel (`antt-core --kernel proved`)** | Transitive closure of `merkle_witness_unique` (35 kernel items) | **< 0.40 s** | `passed (axioms: none, native: 0)` |
+| **Aeneas-Proved Kernel (`antt-core --kernel proved`)** | Transitive closure of `merkle_path_injective` (35 kernel items) | **< 0.40 s** | `passed (axioms: none, native: 0)` |
+| **Aeneas-Proved Kernel (`antt-core --kernel proved`)** | Transitive closure of `high_water_monotonic` (41 kernel items) | **< 0.40 s** | `passed (axioms: none, native: 0)` |
+| **Aeneas-Proved Kernel (`antt-core --kernel proved`)** | Transitive closure of `no_double_accept` (22 kernel items) | **< 0.40 s** | `passed (axioms: none, native: 0)` |
+| **Aeneas-Proved Kernel (`antt-core --kernel proved`)** | Transitive closure of `no_delayed_replay` (69 kernel items) | **< 0.40 s** | `passed (axioms: none, native: 0)` |
 
 ---
 
@@ -77,11 +113,17 @@ After building `antt` and `antt-core` (`cd ../antt && cargo build --release -p a
 
 ## Türkçe Özet (Geliştirici Özeti)
 
-Bu klasör, Anthropic'in açık kaynaklı **Rattle** sistem programlama diliyle birlikte sunduğu **AnTT** kübik kanıt asistanı üzerinde geliştirilmiş ve matematiksel olarak doğrulanmış simetrik şifreleme ile sınır garantili sistem bileşenlerini içerir (`verified_crypto` içinde toplam **71 doğrulanmış bildirim**):
+Bu klasör, Anthropic'in açık kaynaklı **Rattle** sistem programlama diliyle birlikte sunduğu **AnTT** kübik kanıt asistanı üzerinde geliştirilmiş; tam çift yönlü (hem kabul/tamlık hem de ters yönde sağlamlık, sahtecilik reddi ve durum koruma garantili) matematiksel olarak doğrulanmış kriptografi ve ağ/sistem güvenliği bileşenlerini içerir (`verified_crypto` içinde toplam **126 doğrulanmış bildirim**):
 
-- **`BitVec n` (Bağımlı Tipli Bit Vektörleri):** Anahtar ve veri bloklarının uzunluk uyumu derleme anında tip sistemi tarafından garanti altına alınır; çalışma zamanında (runtime) sınır kontrolü maliyeti oluşturmaz.
-- **`stream_roundtrip`:** Herhangi bir `n` bit uzunluğundaki XOR akış şifresinin kayıpsız geri çözüldüğünü kanıtlar.
-- **`feistel_cipher_correct`:** DES, Blowfish ve Twofish gibi blok şifrelerin temelini oluşturan çok turlu **Feistel ağının**, içteki `F` tur fonksiyonu tek yönlü (tersinmez) olsa bile her tur sayısı ve her anahtar dizisi için %100 kayıpsız çözüldüğünü matematiksel tümevarımla kanıtlar.
-- **`bv_rotr1_rotl1` & `rx_cipher_correct`:** `BitVec n` üzerinde dairesel bit döndürme (1-bit ve `k`-bit sağa/sola rotasyon) işlemlerinin birbirinin tam tersi olduğunu ve çok turlu **Rotate-XOR** şifrelemesinin her anahtar dizisi için kayıpsız ve bijektif olduğunu kanıtlar.
-- **`RingCursor` (`Fin (suc cap)` Tabanlı Dairesel Tampon İmleci):** Dairesel tampon (ring buffer) indekslerinin kapasite sınırını (`cap`) asla aşamayacağını derleme zamanında kanıtlar; sınırda sıfıra sarma (`cursor_next_wraps`), güvenli ilerleme (`cursor_next_step`), çok adımlı toplamsal ilerleme (`cursor_advance_add`) ve sıfırlama/doygunluk eşkuvvetlilik (idempotence) teoremlerini içerir.
-- **Çift Çekirdek Doğrulaması:** Hem paralel hızlı AnTT çekirdeğinde (**2.249 bildirim soğuk önbellekle 1,75 sn; sıcak önbellekle 0,02 sn**) hem de Aeneas ile doğrulanmış minimal `antt-core` çekirdeğinde **sıfır aksiyom ve sıfır hatayla** `passed` onayı almıştır.
+- **`BitVec n`, `stream_roundtrip` & `feistel_cipher_correct` (`src/CipherProofs.antt` — 26 bildirim):** Bağımlı tipli sabit genişlikli bit vektörleri, N-bit XOR akış şifresi ve tek yönlü `F` tur fonksiyonuna sahip çok turlu **Feistel blok şifreleme ağının** %100 kayıpsız geri çözüldüğünü kanıtlar.
+- **`bv_rotr1_rotl1`, `rx_cipher_correct` & `RingCursor` (`src/ArxAndRingBuffer.antt` — 45 bildirim):** Dairesel bit döndürme (1-bit ve `k`-bit), çok turlu **Rotate-XOR** şifrelemesi ve `Fin (suc cap)` tabanlı taşması imkânsız dairesel tampon imlecini doğrular.
+- **`MerkleIntegrity` (`src/MerkleIntegrity.antt` — 27 bildirim):** İkili **Merkle Ağacı Üyelik Kanıtı Doğrulayıcısı** için hem alt yol birleştirme ve doğrulama tamlığını (`compute_root_append`, `verify_inclusion_complete`) hem de çarpışma direnci altında **ters yönlü sağlamlığı** (`merkle_witness_unique`, `merkle_path_injective`, `merkle_forged_leaf_rejected`, `merkle_tampered_path_rejected`) kanıtlar; hiçbir sahte yaprağın veya değiştirilmiş kardeş özetin aynı kök altında kabul edilemeyeceğini garanti eder.
+- **`ReplayGuard` (`src/ReplayGuard.antt` — 28 bildirim):** Ağ paketleri için durumlu **Tekrar Saldırısı Önleyici (Anti-Replay) Monoton Nonce Koruması** modeller; taze paketlerin kabulünü (`fresh_nonce_accepted`), eski/tekrar paketlerin reddedilip yüksek su izi (`high_water`) durumunun **kesin olarak değişmeden korunduğunu** (`stale_or_equal_rejected_and_unchanged`), monotonluğu (`high_water_monotonic`) ve hem anlık (`no_double_accept`) hem de gecikmeli paket akışı tekrarlarının (`no_delayed_replay`) her durumda reddedildiğini kanıtlar.
+- **Çift Çekirdek Doğrulaması:** Hem paralel hızlı AnTT çekirdeğinde (**90 modül ve 2.304 bildirim soğuk önbellekle 1,00 sn; sıcak önbellekle 0,01 sn**) hem de Aeneas ile doğrulanmış minimal `antt-core --kernel proved` çekirdeğinde **sıfır aksiyom ve sıfır hatayla** `passed` onayı almıştır.
+
+---
+
+## Author & License
+
+- **Author:** Abdulaziz Akraa (`abdulaziz-1akraa`)
+- **License:** Apache-2.0

@@ -1,2 +1,4 @@
 pub mod ArxAndRingBuffer
 pub mod CipherProofs
+pub mod MerkleIntegrity
+pub mod ReplayGuard
